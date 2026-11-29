@@ -61,7 +61,7 @@ class UMANitroNotSupportedError(RuntimeError):
 
 def validate_uma_atoms_data(atoms, task_name: str, logger=None) -> None:
     """
-    UMA-specific validation: handle charge/spin for OMOL task.
+    Validate UMA charge and spin metadata and apply task-specific defaults.
 
     Sets default values for charge and spin in atoms.info and validates
     they are within acceptable ranges.
@@ -94,8 +94,8 @@ def validate_uma_atoms_data(atoms, task_name: str, logger=None) -> None:
             spin = DEFAULT_SPIN_OMOL
             _logger.warning(
                 "task_name='omol' detected, but spin multiplicity is not set in "
-                "atoms.info. Defaulting to spin=1. Ensure spin is an integer "
-                "representing the spin multiplicity from 0 to 100."
+                "atoms.info. Defaulting to spin=1 (singlet). Set "
+                "spin_multiplicity to the integer multiplicity 2S+1."
             )
         else:
             spin = DEFAULT_SPIN

@@ -57,10 +57,14 @@ def compute_normalizer_and_linear_reference(
         force_rms = 1.0
         if use_forces:
             forces = np.array([force for x in outputs for force in x[2]])
-            force_rms = np.sqrt(np.mean(np.square(forces)))
-            assert (
-                np.isfinite(force_rms).all()
-            ), "We found non-finite values in the forces, please check your input data!"
+            # A fully constrained sample has no free force components.
+            # Exactly zero forces likewise provide no scale; keep native units.
+            if forces.size:
+                rms = np.sqrt(np.mean(np.square(forces, dtype=np.float64)))
+                if not np.isfinite(rms):
+                    raise ValueError("Non-finite force RMS in the training data")
+                if rms > 0:
+                    force_rms = rms
         coeff = compute_lin_ref(atomic_numbers, energies)
     return force_rms, coeff
 
@@ -176,6 +180,11 @@ def launch_processing(
             log.write("\n".join(successful))
         with open(failed_file, "w") as failed_log:
             failed_log.write("\n".join(failed))
+    if not natoms:
+        raise ValueError(
+            f"No structures with all required labels ({', '.join(required_properties)}) "
+            f"in {data_dir}. See {output_dir}/*.failed for rejected frames."
+        )
     np.savez_compressed(output_dir / "metadata.npz", natoms=natoms)
 
 

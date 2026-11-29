@@ -547,3 +547,29 @@ def test_multiplicity_reaches_uma_without_stale_aliases():
         atoms.get_potential_energy()
     with pytest.raises(ValueError, match="Conflicting spin multiplicity"):
         AtomicData.from_ase(atoms, r_data_keys=["spin"])
+
+
+def test_omol_defaults_do_not_conflict_with_subsequent_triplet():
+    predictor = BufferPredictor()
+    predictor.validate_atoms_data = validate_uma_atoms_data
+    seen = []
+
+    def energy(data, requested_properties):
+        seen.append((data.charge.item(), data.spin.item()))
+        return {"energy": data.spin.float()}
+
+    predictor.predict = energy
+    atoms = _atoms()
+    atoms.info.clear()
+    atoms.calc = FAIRChemCalculator(predictor, "omol")
+    assert atoms.get_potential_energy() == 1
+    assert atoms.get_potential_energy() == 1
+    assert not atoms.info
+    atoms.info["spin_multiplicity"] = 3
+    assert atoms.get_potential_energy() == 3
+    assert atoms.get_potential_energy() == 3
+    assert seen == [(0, 1), (0, 3)]
+    assert atoms.info == {"spin_multiplicity": 3}
+    atoms.info["spin"] = 1
+    with pytest.raises(ValueError, match="Conflicting spin multiplicity"):
+        atoms.get_potential_energy()

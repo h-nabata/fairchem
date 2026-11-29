@@ -228,12 +228,12 @@ class FAIRChemCalculator(Calculator):
                 Determines default key names for energy, forces, and stress.
                 Can be one of 'omol', 'omat', 'oc20', 'odac', or 'omc'.
         Notes:
-            - For models that require total charge and spin multiplicity (currently UMA models on omol mode), `charge`
-              and `spin_multiplicity` (also accepted as `spin`) are read from `atoms.info` during calculations.
-                - `charge` must be an integer representing the total charge on the system and can range from -100 to 100.
-                - Spin multiplicity (2S+1) is an integer. If both metadata keys are set, they must agree.
-                - If `task_name="omol"`, and `charge` or `spin` are not set in `atoms.info`, they will default to
-                charge=`0` and spin=`1`.
+            - UMA reads total charge and spin multiplicity from `atoms.info`.
+              The integer `charge` defaults to 0 and may range from -100 to 100.
+            - Set `spin_multiplicity` to 2S+1 for an OMol calculation. The legacy
+              key `spin` is also accepted. If both keys are present, they must agree.
+              OMol defaults to a singlet (1). Other UMA tasks default to the model's
+              null spin token (0).
         """
 
         super().__init__()
@@ -373,10 +373,9 @@ class FAIRChemCalculator(Calculator):
             system_changes (list[str]): The list of changes in the system.
 
         Notes:
-            - `charge` must be an integer representing the total charge on the system and can range from -100 to 100.
-            - Spin multiplicity (2S+1) is an integer. If both metadata keys are set, they must agree.
-            - For `task_name="omol"`, missing charge and spin default to 0 and 1, respectively.
-            - `charge` and `spin` are currently only used for the `omol` head.
+            - For UMA, set total charge and spin multiplicity on `atoms.info` as
+              described in the constructor. The backbone embeds these values for
+              all tasks when charge and spin embeddings are enabled.
             - The `free_energy` is simply a copy of the `energy` and is not the actual electronic free energy.
               It is only set for ASE routines/optimizers that are hard-coded to use this rather than the `energy` key.
         """
@@ -415,15 +414,18 @@ class FAIRChemCalculator(Calculator):
                     name for name in output_properties if name != "stress"
                 ]
 
-        self.predictor.validate_atoms_data(atoms, self.task_name)
-
-        # Standard call to check system_changes etc
+        # Cache the caller's metadata. Model-specific defaults belong to the
+        # input for this prediction and may differ between tasks.
         Calculator.calculate(self, atoms, properties, system_changes)
         # ASE's Atoms.copy() shallow-copies info; own nested metadata too.
         self.atoms.info = copy.deepcopy(atoms.info)
 
-        # Convert using the current a2g object
-        data = self.a2g(atoms)
+        # Validation may edit info. A shallow Atoms copy retains the geometry
+        # and attached calculator without copying their arrays or model state.
+        model_atoms = copy.copy(atoms)
+        model_atoms.info = copy.deepcopy(atoms.info)
+        self.predictor.validate_atoms_data(model_atoms, self.task_name)
+        data = self.a2g(model_atoms)
 
         # Compute requested derivatives only. Energy is cheap once forces have
         # been evaluated and retaining it avoids a second optimizer evaluation.

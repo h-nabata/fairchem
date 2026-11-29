@@ -16,7 +16,11 @@ from ase.io import write
 from hydra import compose, initialize_config_dir
 from hydra.utils import instantiate
 
-from fairchem.core.scripts.create_finetune_dataset import write_ase_db
+from fairchem.core.scripts.create_finetune_dataset import (
+    compute_normalizer_and_linear_reference,
+    launch_processing,
+    write_ase_db,
+)
 from fairchem.core.scripts.create_uma_finetune_dataset import create_yaml
 from fairchem.core.units.mlip_unit.mlip_unit import (
     compute_loss,
@@ -44,8 +48,12 @@ def test_finetune_computes_only_supervised_properties(tmp_path, mode):
     folder = tmp_path / "lmdb"
     folder.mkdir()
     write_ase_db((folder / "data.aselmdb", [source], 0), required_properties=labels)
+    rms, refs = compute_normalizer_and_linear_reference(
+        folder, 1, use_forces="forces" in labels
+    )
+    assert rms == 1.0
     create_yaml(
-        str(folder), str(folder), 1.0, [0.0] * 100, tmp_path, "omol", mode, "tiny"
+        str(folder), str(folder), float(rms), refs, tmp_path, "omol", mode, "tiny"
     )
     with initialize_config_dir(config_dir=str(tmp_path), version_base=None):
         cfg = compose(config_name="uma_sm_finetune_template")
@@ -80,3 +88,17 @@ def test_finetune_computes_only_supervised_properties(tmp_path, mode):
                 metrics = compute_metrics(task, pred, batch, dataset_name="omol")
                 assert metrics.keys() == set(task.metrics)
                 assert all(np.isfinite(metric.metric) for metric in metrics.values())
+
+
+def test_finetune_rejects_unlabeled_split(tmp_path):
+    atoms = molecule("H2O")
+    atoms.calc = SinglePointCalculator(atoms, energy=-1.5)
+    source = tmp_path / "source"
+    source.mkdir()
+    write(source / "water.traj", atoms)
+    output = tmp_path / "val"
+    with pytest.raises(
+        ValueError, match=r"No structures with all required labels .*energy, forces"
+    ):
+        launch_processing(source, output, 1)
+    assert "Missing forces" in (output / "data.0000.failed").read_text()
