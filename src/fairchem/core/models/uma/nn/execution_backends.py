@@ -118,6 +118,8 @@ class ExecutionBackend:
     def get_layer_radial_emb(
         x_edge: torch.Tensor,
         model: torch.nn.Module,
+        *,
+        edge_distance: torch.Tensor | None = None,
         **decomposition,
     ) -> list[torch.Tensor]:
         """
@@ -335,7 +337,7 @@ class UMASFastPytorchBackend(ExecutionBackend):
         rad_funcs = [block.edge_wise.so2_conv_1.rad_func for block in model.blocks]
         if all(rad_func is None for rad_func in rad_funcs):
             return  # Already packed by an earlier preparation.
-        model._unified_radial_mlp = UnifiedRadialMLP(rad_funcs)
+        model._unified_radial_mlp = UnifiedRadialMLP(rad_funcs).train(model.training)
         # Packed weights own the prepared radial state. Keeping the source
         # linears here doubles storage and exposes edits with no effect.
         for block in model.blocks:
@@ -345,6 +347,8 @@ class UMASFastPytorchBackend(ExecutionBackend):
     def get_layer_radial_emb(
         x_edge: torch.Tensor,
         model: torch.nn.Module,
+        *,
+        edge_distance: torch.Tensor | None = None,
         **decomposition,
     ) -> list[torch.Tensor]:
         """
@@ -418,7 +422,26 @@ class UMASFastPortableBackend(UMASFastPytorchBackend):
             )
 
     @staticmethod
-    def get_layer_radial_emb(x_edge, model, **decomposition):
+    def get_layer_radial_emb(x_edge, model, *, edge_distance=None, **decomposition):
+        settings = getattr(model, "_inference_settings", None)
+        mode = getattr(settings, "quintic_radial_mode", "off")
+        if mode != "off":
+            if edge_distance is None:
+                raise ValueError("Quintic radial inference requires raw edge distances")
+            return model._unified_radial_mlp.forward_quintic(
+                edge_distance,
+                decomposition["source_indices"],
+                decomposition["target_indices"],
+                decomposition["source_embedding"],
+                decomposition["target_embedding"],
+                model.distance_expansion,
+                model.cutoff,
+                intervals=settings.quintic_radial_intervals,
+                max_bytes=settings.quintic_radial_max_bytes,
+                mode=mode,
+                first_layer=decomposition["first_layer"],
+                end_layer=decomposition["end_layer"],
+            )
         if decomposition:
             return model._unified_radial_mlp.forward_decomposed(
                 **decomposition, lazy=True

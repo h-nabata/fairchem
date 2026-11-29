@@ -165,7 +165,9 @@ class UnifiedRadialMLP(nn.Module):
     parameters. To update a prepared model, load its packed state dictionary.
     """
 
-    _derived_inference_buffers = frozenset({"_source_table", "_target_table"})
+    _derived_inference_buffers = frozenset(
+        {"_source_table", "_target_table", "_quintic_pairs", "_quintic_coefficients"}
+    )
 
     def __init__(self, radial_mlps: list[RadialMLP]) -> None:
         """
@@ -190,6 +192,7 @@ class UnifiedRadialMLP(nn.Module):
         self.hidden2_features = radial_mlps[0].net[3].out_features
         self.register_buffer("_source_table", None, persistent=False)
         self.register_buffer("_target_table", None, persistent=False)
+        self._init_quintic_cache()
         self._element_cache_key = None
         self._element_cache_owners = ()
         self._element_cache_event = None
@@ -273,6 +276,9 @@ class UnifiedRadialMLP(nn.Module):
         state["_buffers"] = dict(state["_buffers"])
         state["_buffers"]["_source_table"] = None
         state["_buffers"]["_target_table"] = None
+        state["_buffers"]["_quintic_pairs"] = None
+        state["_buffers"]["_quintic_coefficients"] = None
+        state["_quintic_cache"] = None
         state["_element_cache_key"] = None
         state["_element_cache_owners"] = ()
         state["_element_cache_event"] = None
@@ -287,9 +293,19 @@ class UnifiedRadialMLP(nn.Module):
             self.hidden2_features = self.fc2_weight.shape[1]
         self.register_buffer("_source_table", None, persistent=False)
         self.register_buffer("_target_table", None, persistent=False)
+        self._init_quintic_cache()
         self._clear_element_cache()
 
+    def _init_quintic_cache(self):
+        from .quintic_radial import QuinticRadialCache
+
+        self.register_buffer("_quintic_pairs", None, persistent=False)
+        self.register_buffer("_quintic_coefficients", None, persistent=False)
+        # Give concurrent first forwards a single lock and a single table.
+        self._quintic_cache = QuinticRadialCache()
+
     def _clear_element_cache(self) -> None:
+        self._quintic_cache.clear(self)
         self._source_table = None
         self._target_table = None
         self._element_cache_key = None
@@ -346,6 +362,43 @@ class UnifiedRadialMLP(nn.Module):
         """
         h_all = torch.nn.functional.linear(x, self.W1_cat, self.b1_cat)
         return self._tails(h_all, lazy)
+
+    def quintic_radial_stats(self):
+        """Successful table builds/lookups and currently resident table/index bytes."""
+        return self._quintic_cache.stats(self)
+
+    def forward_quintic(
+        self,
+        distance,
+        source_indices,
+        target_indices,
+        source_embedding,
+        target_embedding,
+        gaussian,
+        cutoff,
+        *,
+        intervals,
+        max_bytes,
+        mode,
+        first_layer=0,
+        end_layer=None,
+    ):
+        """Interpolate post-activation hidden features for each layer and directed pair."""
+        return self._quintic_cache.forward(
+            self,
+            distance,
+            source_indices,
+            target_indices,
+            source_embedding,
+            target_embedding,
+            gaussian,
+            cutoff,
+            intervals=intervals,
+            max_bytes=max_bytes,
+            mode=mode,
+            first_layer=first_layer,
+            end_layer=end_layer,
+        )
 
     def forward_decomposed(
         self,

@@ -271,6 +271,12 @@ class InferenceSettings:
     # Approximation is opt-in and travels with model/server cache identity.
     series_b: SeriesBSettings | dict = field(default_factory=SeriesBSettings)
 
+    # Quintic interpolation of the frozen, merged radial MLP. The byte budget
+    # applies to the stored interpolation coefficients for one prepared model.
+    quintic_radial_mode: str = "off"
+    quintic_radial_intervals: int = 1024
+    quintic_radial_max_bytes: int = 256 * 1024**2
+
     def __post_init__(self):
         if isinstance(self.series_b, Mapping):
             self.series_b = SeriesBSettings(**dict(self.series_b))
@@ -330,6 +336,8 @@ class InferenceSettings:
             "xpu_graph_cache_size",
             "neighbor_cache_entries",
             "hessian_chunk_size",
+            "quintic_radial_intervals",
+            "quintic_radial_max_bytes",
         ):
             value = getattr(self, name)
             if isinstance(value, bool) or not isinstance(value, Integral) or value < 1:
@@ -395,6 +403,28 @@ class InferenceSettings:
             raise ValueError(
                 f"base_precision_dtype must be one of {ALLOWED_DTYPES}, got {self.base_precision_dtype}"
             )
+        if self.quintic_radial_mode not in ("off", "table", "fused"):
+            raise ValueError("quintic_radial_mode must be off, table or fused")
+        if self.quintic_radial_mode != "off":
+            if self.execution_mode != "umas_fast_portable" or not self.merge_mole:
+                raise ValueError(
+                    "Quintic radial inference requires execution_mode='umas_fast_portable' "
+                    "and merge_mole=True"
+                )
+            if self.base_precision_dtype != torch.float32 or self.tf32:
+                raise ValueError(
+                    "Quintic radial inference requires FP32 with tf32=False"
+                )
+            if (
+                self.compile
+                or self.xpu_graph
+                or self.activation_checkpointing
+                or self.nitro
+            ):
+                raise ValueError(
+                    "Quintic radial inference requires compile, xpu_graph, "
+                    "activation_checkpointing and nitro disabled"
+                )
         for name in (
             "predict_untrained_forces",
             "predict_untrained_stress",
@@ -564,6 +594,8 @@ def describe_inference_settings(settings: InferenceSettings) -> str:
     the model loads, so the comparison accepts a resolved mode for those presets. Explicit
     backend choices on presets such as xpu must still match.
     """
+    if settings.quintic_radial_mode != "off":
+        return repr(settings)
     auto_backend = replace(settings, execution_mode=None)
     for name, preset in NAME_TO_INFERENCE_SETTING.items():
         if name != "default" and (

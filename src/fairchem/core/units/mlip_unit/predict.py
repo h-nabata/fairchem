@@ -588,6 +588,11 @@ class MLIPPredictUnit(PredictUnit[AtomicData], MLIPPredictUnitProtocol):
         # does not alter other predictors.
         self.inference_settings = copy.deepcopy(inference_settings)
         self.inference_settings.__post_init__()
+        if (
+            self.inference_settings.quintic_radial_mode == "fused"
+            and torch.device(device).type != "xpu"
+        ):
+            raise ValueError("Fused quintic radial inference requires an Intel XPU")
         self._inference_model_path = inference_model_path
         self._overrides = copy.deepcopy(overrides)
         self._requested_device = device
@@ -1063,6 +1068,21 @@ class MLIPPredictUnit(PredictUnit[AtomicData], MLIPPredictUnitProtocol):
         if user is not None and "backbone" in user:
             overrides["backbone"].update(user["backbone"])
 
+        if settings.quintic_radial_mode != "off":
+            from fairchem.core.models.uma.escn_moe import eSCNMDMoeBackbone
+
+            if not issubclass(backbone_cls, eSCNMDMoeBackbone):
+                raise ValueError(
+                    "Quintic radial inference requires a UMA MoLE backbone"
+                )
+            if (
+                overrides["backbone"].get("execution_mode")
+                != ExecutionMode.UMAS_FAST_PORTABLE
+            ):
+                raise ValueError(
+                    "Quintic radial inference requires the umas_fast_portable backend"
+                )
+
         # User overrides take precedence, so validate the effective settings as
         # well; otherwise an override can re-enable a CUDA-only implementation.
         if torch.device(self._requested_device).type == "xpu":
@@ -1221,6 +1241,12 @@ class MLIPPredictUnit(PredictUnit[AtomicData], MLIPPredictUnitProtocol):
             f"Reason: '{consistency_error}'.\n"
             "Use inference_settings='batch' for heterogeneous batched evaluations."
         )
+        if self.inference_settings.quintic_radial_mode != "off":
+            raise ValueError(
+                "Quintic radial inference requires fixed merged composition, task, "
+                "charge and spin within a batch. Use mole_cache_size>0 to reuse "
+                "separately prepared models across homogeneous batches."
+            ) from consistency_error
         if self.inference_settings.series_b.low_rank_fraction is not None:
             raise ValueError(
                 "Series B low-rank weights belong to one merged composition. "
