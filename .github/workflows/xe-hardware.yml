@@ -97,6 +97,7 @@ jobs:
         env:
           TRITON_INTERPRET: "1"
         run: |
+          uv pip install --system pyelftools
           uv pip install --target "$RUNNER_TEMP/quintic-triton" --no-deps \
             --index-url https://download.pytorch.org/whl/xpu 'triton-xpu>=3.9,<3.10.dev0'
           export PYTHONPATH="$RUNNER_TEMP/quintic-triton:$PYTHONPATH"
