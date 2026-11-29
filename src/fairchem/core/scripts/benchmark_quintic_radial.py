@@ -33,6 +33,7 @@ from fairchem.core.calculate.ase_calculator import FAIRChemCalculator
 from fairchem.core.calculate.pretrained_mlip import resolve_checkpoint
 from fairchem.core.common.distutils import parse_device
 from fairchem.core.datasets.atomic_data import AtomicData
+from fairchem.core.models.uma.nn.execution_backends import get_execution_backend
 from fairchem.core.scripts.benchmark_md import run_md
 from fairchem.core.scripts.compare_series_b import (
     _allocator,
@@ -62,22 +63,39 @@ def _checked_route(mode, before, after, evaluations):
 
 
 def _route(predictor):
-    radial = predictor.model.module.backbone._unified_radial_mlp
+    backbone = predictor.model.module.backbone
+    if predictor.inference_settings.execution_mode == "general":
+        # The general backend does not create a unified radial module.
+        return dict.fromkeys(
+            (
+                "builds",
+                "hits",
+                "table_lookups",
+                "fused_lookups",
+                "exact_edges",
+                "pairs",
+                "table_bytes",
+            ),
+            0,
+        )
+    radial = backbone._unified_radial_mlp
     return radial.quintic_radial_stats().copy()
 
 
-def _assert_prepared(predictor, mode):
+def _assert_prepared(predictor, mode, backend):
     s = predictor.inference_settings
     if not (
         s.merge_mole
-        and s.execution_mode == "umas_fast_portable"
+        and s.execution_mode == backend
+        and type(predictor.model.module.backbone.backend)
+        is type(get_execution_backend(backend))
         and s.quintic_radial_mode == mode
         and s.base_precision_dtype == torch.float32
         and not (s.nitro or s.tf32 or s.compile or s.activation_checkpointing)
         and not any(p.requires_grad for p in predictor.model.parameters())
     ):
         raise RuntimeError(
-            "Predictor left the requested frozen, merged portable FP32 configuration"
+            "Predictor left the requested frozen, merged FP32 backend configuration"
         )
 
 
@@ -143,9 +161,10 @@ def _measure(phase, mode, args, checkpoint, atoms, counts):
     elif mode == "fused":
         raise RuntimeError("The fused benchmark requires Intel XPU")
     validation = phase == "validation"
+    backend = args.baseline_backend if mode == "off" else "umas_fast_portable"
     settings = replace(
         inference_settings_xpu(),
-        execution_mode="umas_fast_portable",
+        execution_mode=backend,
         quintic_radial_mode=mode,
         quintic_radial_intervals=args.intervals,
         quintic_radial_max_bytes=args.max_bytes,
@@ -236,7 +255,8 @@ def _measure(phase, mode, args, checkpoint, atoms, counts):
         )
     if mode != "fused" and any(counts.values()):
         raise RuntimeError(f"Unexpected native quintic launch in {mode} mode")
-    _assert_prepared(predictor, mode)
+    _assert_prepared(predictor, mode, backend)
+    report["execution_backend"] = predictor.inference_settings.execution_mode
     return report, values
 
 
@@ -401,6 +421,12 @@ def main(argv=None):
     parser.add_argument("--device", default="xpu:0")
     parser.add_argument("--task", default="omat")
     parser.add_argument("--modes", choices=MODES, nargs="+", default=list(MODES))
+    parser.add_argument(
+        "--baseline-backend",
+        choices=("general", "umas_fast_portable"),
+        default="general",
+        help="off mode uses the standard XPU general backend by default; choose umas_fast_portable to measure the lookup change alone",
+    )
     parser.add_argument("--intervals", type=int, default=1024)
     parser.add_argument("--max-bytes", type=int, default=256 * 2**20)
     parser.add_argument("--steps", type=int, default=50)

@@ -159,13 +159,14 @@ python -m fairchem.core.scripts.benchmark_quintic_radial \
     --stress --output quintic-md.json
 ```
 
-Use a small periodic validation cell for the full Cartesian Hessian. The
-three modes use the same portable FP32 settings, coordinates and initial
-velocities. Each mode runs in a fresh process so cached allocator memory
-from a preceding mode cannot affect its result. The JSON reports cold-start
-cost, warm MD timing and peak PyTorch XPU allocated and reserved memory.
-These allocator counters do not measure total board memory. Compare
-numerical errors on the shared validation geometry before interpreting
+Use a small periodic validation cell for the full Cartesian Hessian. By
+default, `off` uses the existing XPU preset's `general` backend. To isolate
+the cost of the radial MLP alone, add `--baseline-backend umas_fast_portable`;
+all three modes then use the same backend. Both comparisons use strict FP32
+with identical starting coordinates and velocities. Each mode runs in a
+fresh process. The JSON records the backend, cold-start cost, warm MD timing
+and peak allocated and reserved memory tracked by PyTorch's XPU allocator.
+Compare numerical errors on the shared validation geometry before interpreting
 the timings on the larger MD system.
 
 ## Hardware acceptance test

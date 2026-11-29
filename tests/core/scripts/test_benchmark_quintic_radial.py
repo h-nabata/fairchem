@@ -70,14 +70,15 @@ def test_md_and_validation_cells(tmp_path):
         _inputs(args)
 
 
-def test_quintic_cpu_benchmark_through_cli(tmp_path, monkeypatch):
+@pytest.mark.parametrize("baseline", ["general", "umas_fast_portable"])
+def test_quintic_cpu_benchmark_through_cli(tmp_path, monkeypatch, baseline):
     # The portable conversion needs lmax=mmax=2; use tiny random MoLE weights.
     config = tiny_model._model_config()
     config["backbone"].update(lmax=2, mmax=2, num_experts=2, cutoff=3.0)
     monkeypatch.setattr(tiny_model, "_model_config", lambda: config)
     checkpoint = tiny_model.write_tiny_checkpoint(tmp_path / "tiny.pt")
-    structure = tmp_path / "silicon.traj"
-    atoms = bulk("Si")
+    structure = tmp_path / "structure.traj"
+    atoms = bulk("MgO", "rocksalt", a=4.22) if baseline == "general" else bulk("Si")
     atoms.positions[0] += [0.03, 0.04, -0.02]
     write(structure, atoms)
     output = tmp_path / "report.json"
@@ -101,10 +102,17 @@ def test_quintic_cpu_benchmark_through_cli(tmp_path, monkeypatch):
             "--stress",
             "--output",
             str(output),
+            *(["--baseline-backend", baseline] if baseline != "general" else []),
         ]
     )
     result = json.loads(output.read_text())
     assert result["passed"]
+    for phase in ("md", "validation"):
+        assert result["modes"]["off"][phase]["execution_backend"] == baseline
+        assert result["modes"]["off"][phase]["route"]["table_lookups"] == 0
+        assert (
+            result["modes"]["table"][phase]["execution_backend"] == "umas_fast_portable"
+        )
     assert result["inputs"]["validation_source"] == "MD initial coordinates"
     assert (
         len({r["pid"] for mode in result["modes"].values() for r in mode.values()}) == 4
