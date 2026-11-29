@@ -21,6 +21,7 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
 
+from fairchem.core.common.spin import resolve_spin_multiplicity
 from fairchem.core.components.runner import _sync_directory
 
 if TYPE_CHECKING:
@@ -143,7 +144,7 @@ class TrajectoryFrame:
                 fixed = mask
 
         charge = atoms.info.get("charge", None)
-        spin = atoms.info.get("spin", None)
+        spin = resolve_spin_multiplicity(atoms.info)
 
         sid = atoms.info.get("sid")
         if isinstance(sid, (list, tuple)) and len(sid) == 1:

@@ -364,7 +364,10 @@ def compute_metrics(
 
 
 def mt_collater_adapter(
-    tasks: list[Task], exclude_keys: list[str] = DEFAULT_EXCLUDE_KEYS
+    tasks: list[Task],
+    exclude_keys: list[str] = DEFAULT_EXCLUDE_KEYS,
+    *,
+    request_task_properties: bool = False,
 ):
     # this is required because the MTCollater needs the old json formatted task config so we need to convert it here
     task_config_old = {}
@@ -381,7 +384,14 @@ def mt_collater_adapter(
             "train_on_free_atoms": task.train_on_free_atoms,
             "eval_on_free_atoms": task.eval_on_free_atoms,
         }
-    return MTCollater(task_config_old, exclude_keys)
+    # Keep inference-only derivatives in the checkpoint while omitting their
+    # autograd work on training and validation batches.
+    requested = (
+        tuple(sorted({task.property for task in tasks}))
+        if request_task_properties
+        else None
+    )
+    return MTCollater(task_config_old, exclude_keys, requested_properties=requested)
 
 
 def _get_consine_lr_scheduler(

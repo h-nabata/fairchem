@@ -30,6 +30,7 @@ predict_unit: ${local_predict_unit}
 lmp_in: "lammps_in_example.file"
 task_name: "omol"
 charge: null  # defaults to zero
-spin: null  # defaults to 1 for omol and 0 for other tasks
+spin_multiplicity: null  # 2S+1; defaults to 1 for omol and 0 for other tasks
+spin: null  # legacy spelling
 compute_stress: true  # set false only for fixed-cell E/F-only simulations
 type_to_atomic_number: null  # optional LAMMPS atom type -> atomic number for isotope masses

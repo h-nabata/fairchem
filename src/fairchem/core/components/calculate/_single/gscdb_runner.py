@@ -124,7 +124,10 @@ class GSCDBRunner(CalculateRunner):
             atoms = self.input_data[species].copy()
             atoms.info["charge"] = int(atoms.info["charge"])
             atoms.info["spin"] = int(
-                atoms.info.get("multiplicity", atoms.info.get("spin"))
+                atoms.info.get(
+                    "multiplicity",
+                    atoms.info.get("spin", atoms.info.get("spin_multiplicity")),
+                )
             )
             atoms.calc = self.calculator
             try:

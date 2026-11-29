@@ -15,13 +15,19 @@ from fairchem.core.datasets.atomic_data import AtomicData, atomicdata_list_to_ba
 
 
 class MTCollater:
+    # Old serialized collaters retain their original unrestricted outputs.
+    requested_properties: tuple[str, ...] | None = None
+
     def __init__(
         self,
         task_config,
         exclude_keys,
         otf_graph: bool = False,  # Deprecated, do not use!
+        *,
+        requested_properties: tuple[str, ...] | None = None,
     ) -> None:
         self.exclude_keys = exclude_keys
+        self.requested_properties = requested_properties
         self.task_config = task_config
         self.dataset_task_map = self._create_dataset_task_map(task_config)
 
@@ -31,6 +37,8 @@ class MTCollater:
             dataset_task_map=self.dataset_task_map,
             exclude_keys=self.exclude_keys,
         )
+        if self.requested_properties is not None:
+            batch["_requested_properties"] = self.requested_properties
         return batch
 
     def data_list_collater(

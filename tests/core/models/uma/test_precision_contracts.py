@@ -8,6 +8,7 @@ LICENSE file in the root directory of this source tree.
 from __future__ import annotations
 
 import copy
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -368,6 +369,50 @@ def test_portable_geometry_uses_live_radial_and_envelope(customization):
     torch.testing.assert_close(
         derivatives(actual), derivatives(expected), rtol=0, atol=0
     )
+
+
+@pytest.mark.parametrize("device", ["cpu", "xpu"])
+@pytest.mark.parametrize(
+    "charge,spin",
+    [((0, 2), (0, 0)), ((0, 0), (2, 4)), ((2, 4), (0, 2)), ((0, 2), (1, 3))],
+    ids=["charge", "spin", "both", "overlap"],
+)
+def test_balanced_channels_are_invariant_to_replicating_a_cell(device, charge, spin):
+    if device == "xpu" and not torch.xpu.is_available():
+        pytest.skip("Requires a real Intel XPU")
+    model = SimpleNamespace(
+        charge_channel_start=charge[0],
+        charge_channel_end=charge[1],
+        spin_channel_start=spin[0],
+        spin_channel_end=spin[1],
+    )
+    cell = torch.arange(8 * 2 * 5, device=device).reshape(8, 2, 5).float() / 13 + 0.85
+
+    def evaluate(copies, mixed, dtype):
+        values = cell.repeat(copies, 1, 1)
+        if mixed:
+            values = torch.cat((values, cell.flip([0])))
+        values = values.to(dtype).requires_grad_()
+        replicas = torch.tensor([copies, 1] if mixed else [copies], device=device)
+        counts = replicas * len(cell)
+        batch = torch.arange(len(counts), device=device).repeat_interleave(counts)
+        # Total charge and the number of unpaired spins are extensive.
+        result = eSCNMDBackbone.balance_channels(
+            model, values, replicas, 1 + 2 * replicas, counts, batch
+        )
+        (gradient,) = torch.autograd.grad(result.square().sum(), values)
+        return result.detach(), gradient
+
+    expected = evaluate(1, False, torch.float64)
+    for mixed in (False, True):
+        copies = 4096
+        for actual, one_cell in zip(
+            evaluate(copies, mixed, torch.float32), expected, strict=True
+        ):
+            tiled = one_cell.float().repeat(copies, 1, 1)
+            if mixed:
+                tiled = torch.cat((tiled, one_cell.float().flip([0])))
+            torch.testing.assert_close(actual, tiled, rtol=1e-6, atol=1e-6)
 
 
 def test_per_system_pnorm_is_batch_independent_and_legacy_pnorm_is_preserved():

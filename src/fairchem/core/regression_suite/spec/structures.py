@@ -15,6 +15,7 @@ import numpy as np
 from ase import Atoms
 from ase.data import atomic_masses
 
+from fairchem.core.common.spin import resolve_spin_multiplicity
 from fairchem.core.regression_suite.spec.hashing import json_value, stable_hash
 from fairchem.core.regression_suite.spec.schema import (
     CaseSpec,
@@ -44,7 +45,7 @@ def atoms_hash(atoms: Atoms, *, mass_dependent: bool = False) -> str:
             json_value(constraint.todict()) for constraint in atoms.constraints
         ],
         "charge": json_value(atoms.info.get("charge")),
-        "spin": json_value(atoms.info.get("spin")),
+        "spin": resolve_spin_multiplicity(atoms.info),
     }
     if mass_dependent:
         masses = atoms.get_masses()

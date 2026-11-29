@@ -165,15 +165,23 @@ def test_requires_effective_metal_units(tmp_path, units):
     assert not predictor.inputs
 
 
-@pytest.mark.parametrize("spin,expected", [(None, 1), (3, 3)])
-def test_omol_spin_and_force_only_mode(tmp_path, spin, expected):
+@pytest.mark.parametrize(
+    ("metadata", "expected"),
+    [
+        ({}, 1),
+        ({"spin": 3}, 3),
+        ({"spin_multiplicity": 3}, 3),
+        ({"spin": 3, "spin_multiplicity": 3}, 3),
+    ],
+)
+def test_omol_spin_and_force_only_mode(tmp_path, metadata, expected):
     predictor = BondPredictor()
     lmp = run_lammps_with_fairchem(
         predictor,
         write_script(tmp_path, "run 0"),
         "omol",
-        spin=spin,
         compute_stress=False,
+        **metadata,
     )
     try:
         if lmp.extract_setting("world_rank") == 0:

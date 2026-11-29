@@ -148,3 +148,18 @@ def test_wrapper_requests_only_implemented_properties(monkeypatch):
     second = model(state)
     torch.testing.assert_close(second["forces"], -2 * state.positions)
     assert not torch.equal(first["forces"], second["forces"])
+
+
+def test_cached_multiplicity_tracks_both_spellings():
+    state = _state()
+    del state.system_extras["spin"]
+    state.system_extras["spin_multiplicity"] = torch.tensor([3])
+    converter = torchsim_interface._SimStateConverter()
+    assert converter(state, "omol", torch.float32).spin.item() == 3
+    state.spin_multiplicity.fill_(5)
+    assert converter(state, "omol", torch.float32).spin.item() == 5
+    state.system_extras["spin"] = torch.tensor([5])
+    assert converter(state, "omol", torch.float32).spin.item() == 5
+    state.spin.fill_(1)
+    with pytest.raises(ValueError, match="Conflicting spin multiplicity"):
+        converter(state, "omol", torch.float32)

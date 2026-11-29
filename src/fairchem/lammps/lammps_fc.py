@@ -25,6 +25,7 @@ from fairchem.core.calculate.ase_calculator import (
     _calculator_predictions,
     _predictor_graph_options,
 )
+from fairchem.core.common.spin import resolve_spin_multiplicity
 from fairchem.core.datasets.atomic_data import AtomicData
 from fairchem.core.units.mlip_unit.api.inference import validate_uma_atoms_data
 from lammps import lammps
@@ -486,12 +487,23 @@ def _initialize_predictor(predictor, comm):
     return predictor, graph_options
 
 
-def _charge_spin(task_name, charge, spin):
+def _charge_spin(task_name, charge, spin, spin_multiplicity=None):
     atoms = Atoms(
-        info={k: v for k, v in (("charge", charge), ("spin", spin)) if v is not None}
+        info={
+            key: value
+            for key, value in (
+                ("charge", charge),
+                ("spin", spin),
+                ("spin_multiplicity", spin_multiplicity),
+            )
+            if value is not None
+        }
     )
     validate_uma_atoms_data(atoms, task_name)
-    return atoms.info
+    return {
+        "charge": atoms.info["charge"],
+        "spin": resolve_spin_multiplicity(atoms.info),
+    }
 
 
 def run_lammps_with_fairchem(
@@ -502,10 +514,11 @@ def run_lammps_with_fairchem(
     spin: int | None = None,
     type_to_atomic_number=None,
     *,
+    spin_multiplicity: int | None = None,
     compute_stress: bool = True,
 ):
     """Run an input file with a predictor or a factory evaluated on rank zero."""
-    metadata = _charge_spin(task_name, charge, spin)
+    metadata = _charge_spin(task_name, charge, spin, spin_multiplicity)
     lmp = _FairChemLammps(
         name=os.environ.get("LAMMPS_MACHINE_NAME"),
         cmdargs=["-nocite", "-log", "none", "-echo", "screen"],
@@ -549,7 +562,8 @@ def main(cfg: DictConfig):
         cfg.lmp_in,
         cfg.task_name,
         cfg.charge,
-        cfg.spin,
+        cfg.get("spin"),
+        spin_multiplicity=cfg.get("spin_multiplicity"),
         compute_stress=cfg.compute_stress,
         **(
             {"type_to_atomic_number": cfg.type_to_atomic_number}

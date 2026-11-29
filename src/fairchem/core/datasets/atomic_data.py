@@ -29,6 +29,7 @@ from ase.geometry import wrap_positions
 from ase.stress import full_3x3_to_voigt_6_stress, voigt_6_to_full_3x3_stress
 from monty.dev import requires
 
+from fairchem.core.common.spin import SPIN_KEYS, resolve_spin_multiplicity
 from fairchem.core.common.utils import StrEnum
 from fairchem.core.graph.compute import canonicalize_external_edges
 from fairchem.core.graph.radius_graph_pbc import (
@@ -203,15 +204,17 @@ def get_neighbors_pymatgen(
     # Pymatgen searches in double precision. Cap neighbors in the same
     # locally wrapped, model-rounded geometry as the native search, then
     # convert each retained shift back to the caller's coordinate frame.
-    pos = torch.as_tensor(atoms.get_positions(), dtype=target_dtype)
-    cell = torch.as_tensor(np.asarray(atoms.cell), dtype=target_dtype)
-    flags = torch.as_tensor(atoms.pbc).reshape(1, 3)
+    pos = torch.as_tensor(atoms.get_positions(), dtype=target_dtype, device="cpu")
+    cell = torch.as_tensor(np.asarray(atoms.cell), dtype=target_dtype, device="cpu")
+    flags = torch.as_tensor(atoms.pbc, device="cpu").reshape(1, 3)
     search_cell = complete_periodic_cell(cell.unsqueeze(0), flags)[0]
     images = None
     scale = float(cutoff)
     if atoms.pbc.any():
         data = types.SimpleNamespace(
-            pos=pos, cell=cell.unsqueeze(0), natoms=torch.tensor([len(atoms)])
+            pos=pos,
+            cell=cell.unsqueeze(0),
+            natoms=torch.tensor([len(atoms)], device="cpu"),
         )
         pos, images, _ = periodic_search_frame(data, flags)
         if len(pos):
@@ -236,10 +239,10 @@ def get_neighbors_pymatgen(
     )
     order = np.argsort(_c_index, kind="stable")
     _c_index, _n_index, _offsets = _c_index[order], _n_index[order], _offsets[order]
-    shifts = torch.as_tensor(_offsets, dtype=target_dtype) @ cell
+    shifts = torch.as_tensor(_offsets, dtype=target_dtype, device="cpu") @ cell
     squared = ((pos[_c_index] - pos[_n_index]) - shifts).square().sum(-1)
     selected = torch.where((squared > 0) & (squared <= cutoff * cutoff))[0]
-    centers = torch.as_tensor(_c_index)[selected].long()
+    centers = torch.as_tensor(_c_index, device="cpu")[selected].long()
     squared = squared[selected]
     if enforce_max_neighbors_strictly is None:
         # The original standalone converter uses Python slicing, including for
@@ -256,7 +259,7 @@ def get_neighbors_pymatgen(
         n_distance = np.sqrt(d2[kept])
     else:
         keep, _ = get_max_neighbors_mask(
-            torch.tensor([len(atoms)]),
+            torch.tensor([len(atoms)], device="cpu"),
             centers,
             squared,
             max_neigh,
@@ -599,7 +602,7 @@ class AtomicData:
             # Constraints must not restore the original unwrapped geometry.
             atoms.set_positions(pos.numpy(), apply_constraint=False)
             atoms.set_cell(
-                torch.as_tensor(np.asarray(search_cell)).to(target_dtype).numpy(),
+                torch.from_numpy(np.asarray(search_cell)).to(target_dtype).numpy(),
                 apply_constraint=False,
             )
             if external_graph_method == ExternalGraphMethod.PYMATGEN:
@@ -687,32 +690,31 @@ class AtomicData:
                 1, 3, 3
             )
 
-        # TODO another way to specify this is to specify a key. maybe total_charge
-        def integer_metadata(name):
-            if (
-                name in atoms.info
-                and (r_data_keys is None or name not in r_data_keys)
-                and not np.array_equal(atoms.info[name], 0)
-            ):
-                warnings.warn(
-                    f"Discarding nonzero ASE {name}; include {name!r} in r_data_keys to retain it",
-                    UserWarning,
-                    stacklevel=3,
-                )
-            value = (
-                atoms.info.get(name, 0)
-                if r_data_keys is not None and name in r_data_keys
-                else 0
-            )
+        def integer_metadata(name, value, selected):
+            if not selected:
+                if not np.array_equal(value, 0):
+                    warnings.warn(
+                        f"Discarding nonzero ASE {name}; include {name!r} in r_data_keys to retain it",
+                        UserWarning,
+                        stacklevel=3,
+                    )
+                value = 0
             if isinstance(value, (bool, np.bool_)) or not isinstance(value, Integral):
                 raise TypeError(f"atoms.info['{name}'] must be an integer")
             return torch.tensor([int(value)], dtype=torch.long, device="cpu")
 
-        charge, spin = integer_metadata("charge"), integer_metadata("spin")
+        keys = r_data_keys or ()
+        charge = integer_metadata(
+            "charge", atoms.info.get("charge", 0), "charge" in keys
+        )
+        read_spin = any(key in keys for key in SPIN_KEYS)
+        spin_value = (
+            resolve_spin_multiplicity(atoms.info, default=0)
+            if read_spin
+            else atoms.info.get("spin_multiplicity", atoms.info.get("spin", 0))
+        )
+        spin = integer_metadata("spin", spin_value, read_spin)
 
-        # NOTE: code assumes these are ints.. not tensors
-        # charge = atoms.info.get("charge", 0)
-        # spin = atoms.info.get("spin", 0)
         data = cls(
             pos=pos,
             atomic_numbers=atomic_numbers,
