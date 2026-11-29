@@ -85,6 +85,25 @@ jobs:
             tests/core/units/mlip_unit/test_finetune_properties.py \
             tests/core/units/mlip_unit/test_mlip_unit.py::test_full_train_eval_from_cli_aselmdb \
             tests/core/units/mlip_unit/test_mlip_unit.py::test_full_conserving_mole_eval_from_cli
+      - name: Verify quintic radial lookup and conservative derivatives
+        run: |
+          python -m pytest -c packages/fairchem-core/pyproject.toml \
+            tests/core/models/uma/nn/test_quintic_radial.py \
+            tests/core/models/uma/nn/test_xpu_quintic_radial.py \
+            tests/core/units/mlip_unit/test_quintic_radial_settings.py \
+            tests/core/units/mlip_unit/test_quintic_radial_predict.py \
+            tests/core/scripts/test_benchmark_quintic_radial.py
+      - name: Exercise the Intel Triton polynomial and adjoint in the CPU interpreter
+        env:
+          TRITON_INTERPRET: "1"
+        run: |
+          uv pip install --system pyelftools
+          uv pip install --target "$RUNNER_TEMP/quintic-triton" --no-deps \
+            --index-url https://download.pytorch.org/whl/xpu 'triton-xpu>=3.9,<3.10.dev0'
+          export PYTHONPATH="$RUNNER_TEMP/quintic-triton:$PYTHONPATH"
+          python -c 'import triton.language.extra.intel.libdevice'
+          python -m pytest -c packages/fairchem-core/pyproject.toml \
+            tests/core/models/uma/nn/test_xpu_quintic_radial.py::test_raw_triton_interpreter
 
   two-b70:
     if: github.repository == 'h-nabata/fairchem' && github.ref == 'refs/heads/intel-xpu-fp32' && vars.XE_B70_CI == 'true'
@@ -150,6 +169,19 @@ jobs:
               --compare-merged "${options[@]}" --case periodic --neighbor-skin 0.5 \
               --geometry-workloads subskin rebuild strain --output "results/$mode.json"
           done
+      - name: Compare direct and quintic UMA-S inference on B70
+        run: |
+          python -m pytest -q --junitxml=results/quintic-kernels.xml \
+            tests/core/models/uma/nn/test_xpu_quintic_radial.py::test_native_launches_and_hvp \
+            tests/core/units/mlip_unit/test_quintic_radial_predict.py -k 'native_launches or xpu'
+          python - <<'PY'
+          import xml.etree.ElementTree as ET
+          cases = ET.parse("results/quintic-kernels.xml").findall(".//testcase")
+          assert len(cases) >= 3 and all(c.find("skipped") is None for c in cases)
+          PY
+          python -m fairchem.core.scripts.benchmark_quintic_radial \
+            --checkpoint "$MODEL" --device xpu:0 --intervals 1024 \
+            --warmup 5 --steps 50 --stress --output results/quintic-md.json
       - name: Compare Xe profiles with the pinned physical reference
         if: vars.XE_B70_BASELINE != ''
         env:

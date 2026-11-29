@@ -1077,6 +1077,7 @@ class eSCNMDBackbone(nn.Module, MOLEInterface):
                         radial_group = self.backend.get_layer_radial_emb(
                             x_edge,
                             self,
+                            edge_distance=graph_dict["edge_distance"],
                             distance_features=edge_distance_embedding,
                             source_indices=source_indices,
                             target_indices=target_indices,
