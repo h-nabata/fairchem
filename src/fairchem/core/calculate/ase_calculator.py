@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING, Literal
 
 import numpy as np
 import torch
+from ase import Atoms
 from ase.calculators.calculator import (
     Calculator,
     PropertyNotImplementedError,
@@ -33,8 +34,6 @@ from fairchem.core.units.mlip_unit.api.inference import (
 )
 
 if TYPE_CHECKING:
-    from ase import Atoms
-
     from fairchem.core.units.mlip_unit import MLIPPredictUnit
 
 
@@ -422,8 +421,26 @@ class FAIRChemCalculator(Calculator):
 
         # Validation may edit info. A shallow Atoms copy retains the geometry
         # and attached calculator without copying their arrays or model state.
-        model_atoms = copy.copy(atoms)
-        model_atoms.info = copy.deepcopy(atoms.info)
+        if type(atoms) is Atoms:
+            model_atoms = copy.copy(atoms)
+            model_atoms.info = copy.deepcopy(atoms.info)
+        else:
+            # Atoms-compatible proxies may require their own copy protocol.
+            model_atoms = atoms.copy()
+            # A proxy may delegate its info attribute to a wrapped Atoms.
+            # Install owned nested values in the proxy's actual mapping.
+            if model_atoms.info is atoms.info:
+                model_atoms.info = copy.deepcopy(atoms.info)
+            else:
+                info = model_atoms.info
+                memo = {id(atoms.info): info}
+                info.update(
+                    {
+                        key: copy.deepcopy(value, memo)
+                        for key, value in atoms.info.items()
+                    }
+                )
+            model_atoms.calc = atoms.calc
         self.predictor.validate_atoms_data(model_atoms, self.task_name)
         data = self.a2g(model_atoms)
 

@@ -14,6 +14,7 @@ from typing import ClassVar
 import numpy as np
 import pytest
 import torch
+from ase import Atoms
 from ase.build import molecule
 from ase.calculators.lj import LennardJones
 from ase.calculators.mixing import SumCalculator
@@ -573,3 +574,24 @@ def test_omol_defaults_do_not_conflict_with_subsequent_triplet():
     atoms.info["spin"] = 1
     with pytest.raises(ValueError, match="Conflicting spin multiplicity"):
         atoms.get_potential_energy()
+
+
+def test_validation_owns_nested_info_on_ase_subclasses():
+    class ShallowInfoAtoms(Atoms):
+        def copy(self):
+            result = super().copy()
+            result.info = self.info.copy()
+            return result
+
+    def validate(atoms, task_name):
+        atoms.info["job"]["labels"].append("checked")
+        validate_uma_atoms_data(atoms, task_name)
+
+    predictor = BufferPredictor()
+    predictor.validate_atoms_data = validate
+    atoms = ShallowInfoAtoms(_atoms())
+    atoms.info["job"] = {"labels": ["input"]}
+    atoms.calc = FAIRChemCalculator(predictor, "omol")
+    atoms.get_potential_energy()
+    assert atoms.info["job"]["labels"] == ["input"]
+    assert atoms.calc.atoms.info["job"]["labels"] == ["input"]

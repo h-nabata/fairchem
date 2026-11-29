@@ -2615,9 +2615,8 @@ class BatchServerPredictUnit(MLIPPredictUnitProtocol):
             )
         self.server_handle = server_handle
         self._model_spec = model_spec
-        # A bounded, owned snapshot detects in-place metadata edits and prevents
-        # a newly allocated dictionary from matching an old id. Array/tensor
-        # metadata bypasses this optimization because external writes can occur.
+        # Keep one value-based validation result. Array/tensor metadata
+        # bypasses the cache because external writes can occur.
         self._validated_info = None
         # Per-call ``.result()`` timeout (seconds). Sourced from
         # ``FAIRCHEM_BATCH_SERVER_TIMEOUT_S`` so callers can override
@@ -2704,27 +2703,39 @@ class BatchServerPredictUnit(MLIPPredictUnitProtocol):
         ``predict_unit.validate_atoms_data`` on a stub ``Atoms`` and
         returns the mutated ``atoms.info`` dict which is applied locally.
 
-        Reuse validation only for the same dictionary, task and immutable
-        metadata values. Charge/spin edits and mutable array values must be
-        revalidated; validation can reject values, not just install defaults.
+        A fresh ASE geometry may carry the same task and metadata. Reapply
+        the cached defaults to that geometry. Changed values and array
+        metadata are revalidated on the server.
         """
         snapshot = _validation_info_snapshot(atoms.info)
         cached = self._validated_info
-        if (
-            snapshot is not None
-            and cached is not None
-            and cached[0] is atoms.info
-            and cached[1] == task_name
-            and cached[2] == snapshot
-        ):
-            return
+        if snapshot is not None and cached is not None and cached[0] == task_name:
+            _, previous, normalized, updates = cached
+            if snapshot == normalized:
+                return
+            if snapshot == previous:
+                atoms.info.update(copy.deepcopy(updates))
+                return
         updated_info = self.server_handle.validate_atoms_data.remote(
             copy.deepcopy(atoms.info), task_name, spec=self._model_spec
         ).result(timeout_s=self._request_timeout_s)
-        atoms.info.update(copy.deepcopy(updated_info))
-        snapshot = _validation_info_snapshot(atoms.info)
+        # The server returns a full dictionary. Preserve the caller's existing
+        # nested objects when validation only added defaults to other fields.
+        updates = updated_info
+        if snapshot is not None:
+            updates = {
+                key: value
+                for key, value in updated_info.items()
+                if key not in atoms.info
+                or _validation_info_snapshot(value)
+                != _validation_info_snapshot(atoms.info[key])
+            }
+        atoms.info.update(copy.deepcopy(updates))
+        normalized = _validation_info_snapshot(atoms.info)
         self._validated_info = (
-            (atoms.info, task_name, snapshot) if snapshot is not None else None
+            (task_name, snapshot, normalized, copy.deepcopy(updates))
+            if snapshot is not None and normalized is not None
+            else None
         )
 
     @cached_property

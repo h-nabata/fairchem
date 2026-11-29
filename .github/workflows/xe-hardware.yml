@@ -61,7 +61,12 @@ jobs:
             tests/core/calculate/test_ase_interop_jobs.py::test_cached_result_revalidates_charge_and_spin_types \
             tests/core/calculate/test_ase_interop_jobs.py::test_multiplicity_reaches_uma_without_stale_aliases \
             tests/core/calculate/test_ase_interop_jobs.py::test_omol_defaults_do_not_conflict_with_subsequent_triplet \
+            tests/core/calculate/test_ase_interop_jobs.py::test_validation_owns_nested_info_on_ase_subclasses \
+            tests/core/calculate/test_nitro_wrappers_interop.py::test_atomic_data_accepts_owned_cpu_tensor_metadata \
+            tests/core/calculate/test_nitro_wrappers_interop.py::test_nonperiodic_external_graph_completes_only_owned_cell \
             tests/core/components/test_batch_server_interop.py::test_checkpoint_update_preserves_cached_client_interface \
+            tests/core/units/mlip_unit/test_predict_interoperability.py::test_remote_validation_rechecks_mutations_and_owns_returned_metadata \
+            tests/core/units/mlip_unit/test_predict_interoperability.py::test_remote_ase_defaults_are_reused_for_changed_geometry \
             tests/core/components/test_md_runner.py \
             tests/core/graph/test_geometry.py \
             tests/core/graph/test_periodic_topology_regressions.py \
