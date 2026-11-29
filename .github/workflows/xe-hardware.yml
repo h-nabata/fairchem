@@ -32,6 +32,7 @@ jobs:
           python-version: "3.12"
       - name: Install CPU PyTorch and portable runtime dependencies
         run: |
+          python -m compileall -q main.py src/fairchem
           python -m pip install uv
           uv pip install --system --index-url https://download.pytorch.org/whl/cpu 'torch==2.15.0+cpu'
           python - <<'PYDEPS' > "$RUNNER_TEMP/fairchem-cpu-deps.txt"
@@ -57,6 +58,7 @@ jobs:
             tests/core/calculate/test_resolve_checkpoint.py \
             tests/core/calculate/test_xpu_pretrained.py \
             tests/core/calculate/test_ase_interop_jobs.py::test_cached_result_revalidates_charge_and_spin_types \
+            tests/core/calculate/test_ase_interop_jobs.py::test_multiplicity_reaches_uma_without_stale_aliases \
             tests/core/components/test_batch_server_interop.py::test_checkpoint_update_preserves_cached_client_interface \
             tests/core/components/test_md_runner.py \
             tests/core/graph/test_geometry.py \
@@ -65,10 +67,15 @@ jobs:
             tests/core/models/uma/test_precision_contracts.py \
             tests/core/models/uma/nn/test_series_a_radial.py \
             tests/core/scripts/test_validate_xpu.py::test_fp64_reference_derivative_failure_fails_validation \
+            tests/core/scripts/test_create_finetune_dataset.py::test_mixed_labels_match_requested_finetune_tasks \
             tests/core/models/uma/test_moe_routing_memory.py::test_single_system_mole_counts_local_and_padding_edges_from_shape \
+            tests/core/models/uma/test_moe_routing_memory.py::test_grouped_mole_only_skips_padding_for_aligned_weights \
+            tests/core/models/uma/test_moe_routing_memory.py::test_uniform_mole_layout_reads_live_inference_inputs_and_weights \
             tests/core/regression_suite/test_measurement_integrity.py \
+            tests/core/regression_suite/test_xe_acceptance.py::test_spin_multiplicity_alias_preserves_case_identity \
             tests/core/units/mlip_unit/test_hessian_predict.py::test_periodic_hessian_vs_numerical_cpu \
             tests/core/units/mlip_unit/test_task_label_masks.py \
+            tests/core/units/mlip_unit/test_finetune_properties.py \
             tests/core/units/mlip_unit/test_mlip_unit.py::test_full_train_eval_from_cli_aselmdb \
             tests/core/units/mlip_unit/test_mlip_unit.py::test_full_conserving_mole_eval_from_cli
 
@@ -101,6 +108,10 @@ jobs:
       - name: Verify cross-device kernels, derivatives and cross-stream replay
         run: |
           python -m pytest -q --junitxml=results/kernels.xml \
+            'tests/core/models/uma/test_precision_contracts.py::test_balanced_channels_are_invariant_to_replicating_a_cell[charge-xpu]' \
+            'tests/core/models/uma/test_precision_contracts.py::test_balanced_channels_are_invariant_to_replicating_a_cell[spin-xpu]' \
+            'tests/core/models/uma/test_precision_contracts.py::test_balanced_channels_are_invariant_to_replicating_a_cell[both-xpu]' \
+            'tests/core/models/uma/test_precision_contracts.py::test_balanced_channels_are_invariant_to_replicating_a_cell[overlap-xpu]' \
             'tests/core/graph/test_periodic_topology_regressions.py::test_external_stress_batch_matches_independent_virials_and_training_gradients[xpu-fp32]' \
             'tests/core/graph/test_periodic_topology_regressions.py::test_external_stress_batch_matches_independent_virials_and_training_gradients[xpu-fp64]' \
             'tests/core/graph/test_periodic_topology_regressions.py::test_short_periodic_bond_with_large_common_origin[xpu-external]' \
@@ -110,10 +121,14 @@ jobs:
             tests/core/models/uma/test_xpu_radial_kernels.py::test_actual_xpu_forward_force_and_hvp \
             tests/core/models/uma/test_portable_fused_backend.py::test_xpu_csr_cache_cross_stream_reuse \
             tests/core/units/mlip_unit/test_inference_runtime.py::test_xpu_numeric_graph_values_gradients_and_two_submission_streams
+          python -m pytest -q --junitxml=results/mole.xml \
+            tests/core/models/uma/test_moe_routing_memory.py::test_grouped_mole_only_skips_padding_for_aligned_weights -k xpu
           python - <<'PY'
           import xml.etree.ElementTree as ET
           cases = ET.parse("results/kernels.xml").findall(".//testcase")
-          assert len(cases) >= 10 and all(c.find("skipped") is None for c in cases)
+          assert len(cases) >= 14 and all(c.find("skipped") is None for c in cases)
+          mole = ET.parse("results/mole.xml").findall(".//testcase")
+          assert mole and all(c.find("skipped") is None for c in mole)
           PY
       - name: Compare FP32, FP64, graph replay and compiled blocks with CPU
         run: |

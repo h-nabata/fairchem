@@ -158,8 +158,9 @@ class PaddedPlan(NamedTuple):
     groups: tuple[PaddedGroup, ...]
     # Total padded rows over all groups
     padded_rows: int
-    # Padded position of each input row, in input order
-    index: torch.Tensor
+    # Padded position of each input row. None denotes consecutive, equally
+    # sized systems that already form a dense batch in their original order.
+    index: torch.Tensor | None
 
 
 def _chunk_segments(boundaries, start, rows):
@@ -206,6 +207,11 @@ def _build_padded_plan(
     ]
     if len(segments) < 2 or sum(seg[2] for seg in segments) != num_rows:
         return None
+
+    if segments[-1][0] - segments[0][0] + 1 == len(segments) and all(
+        rows == segments[0][2] for _, _, rows in segments
+    ):
+        return PaddedPlan((), num_rows, None)
 
     grouped = []  # each group sorted by rows, largest first
     group_rows = 0
@@ -431,6 +437,15 @@ class MOLE(torch.nn.Module):
         Returns:
             Output of shape (rows, ..., out_features).
         """
+        if plan.index is None:
+            # Homogeneous replicas or equally sized checkpoint chunks already
+            # align with the consecutive mixed weights. Keep SO(2) component
+            # rows in order without allocating padded inputs or gather indices.
+            grouped = x.reshape(weights.shape[0], -1, x.shape[-1])
+            out = torch.bmm(grouped, weights.transpose(1, 2))
+            out = out.reshape(*x.shape[:-1], weights.shape[1])
+            return out if self.bias is None else out + self.bias
+
         rows = x.reshape(x.shape[0], -1, x.shape[-1])
         width, in_features = rows.shape[1], rows.shape[2]
         padded = rows.new_zeros(plan.padded_rows, width, in_features)

@@ -13,6 +13,7 @@ import logging
 import multiprocessing as mp
 import os
 import random
+from functools import partial
 from pathlib import Path
 
 import numpy as np
@@ -25,7 +26,9 @@ from fairchem.core.datasets import AseDBDataset
 logging.basicConfig(level=logging.INFO)
 
 
-def compute_normalizer_and_linear_reference(train_path, num_workers):
+def compute_normalizer_and_linear_reference(
+    train_path, num_workers, *, use_forces=True
+):
     """
     Given a path to an ASE database file, compute the normalizer value and linear
     reference coefficients. These are used to normalize energies and forces during
@@ -41,29 +44,36 @@ def compute_normalizer_and_linear_reference(train_path, num_workers):
     with mp.get_context("fork").Pool(num_workers) as pool:
         outputs = list(
             tqdm(
-                pool.imap(extract_energy_and_forces, sample_indices),
+                pool.imap(
+                    partial(extract_energy_and_forces, use_forces=use_forces),
+                    sample_indices,
+                ),
                 total=len(sample_indices),
                 desc="Computing normalizer values.",
             )
         )
         atomic_numbers = [x[0] for x in outputs]
         energies = [x[1] for x in outputs]
-        forces = np.array([force for x in outputs for force in x[2]])
-        force_rms = np.sqrt(np.mean(np.square(forces)))
-        assert (
-            np.isfinite(force_rms).all()
-        ), "We found non-finite values in the forces, please check your input data!"
+        force_rms = 1.0
+        if use_forces:
+            forces = np.array([force for x in outputs for force in x[2]])
+            force_rms = np.sqrt(np.mean(np.square(forces)))
+            assert (
+                np.isfinite(force_rms).all()
+            ), "We found non-finite values in the forces, please check your input data!"
         coeff = compute_lin_ref(atomic_numbers, energies)
     return force_rms, coeff
 
 
-def extract_energy_and_forces(idx):
+def extract_energy_and_forces(idx, *, use_forces=True):
     """
     Extract energy and forces from an ASE atoms object at a given index in the dataset.
     """
     atoms = dataset.get_atoms(idx)
     atomic_numbers = atoms.get_atomic_numbers()
     energy = atoms.get_potential_energy()
+    if not use_forces:
+        return atomic_numbers, energy, None
     forces = atoms.get_forces()
     n_atoms = len(atoms)
 
@@ -97,7 +107,7 @@ def compute_lin_ref(atomic_numbers, energies):
     return coeff.tolist()
 
 
-def write_ase_db(mp_arg):
+def write_ase_db(mp_arg, *, required_properties=("energy", "forces")):
     """
     Write ASE atoms objects to an ASE database file. This function is designed to be
     run in parallel using multiprocessing.
@@ -111,22 +121,32 @@ def write_ase_db(mp_arg):
         for file in tqdm(file_list, position=worker_id):
             atoms_list = read(file, ":")
             for i, atoms in enumerate(atoms_list):
-                try:
-                    assert (
-                        atoms.calc is not None
-                    ), "No calculator attached to atoms object."
-                    assert "energy" in atoms.calc.results, "Missing energy result"
-                    assert "forces" in atoms.calc.results, "Missing forces result"
-                    db.write(atoms, data=atoms.info)
-                    natoms.append(len(atoms))
-                    successful.append(f"{file},{i}")
-                except AssertionError as e:
-                    failed.append(f"{file},{i}: {e!s}")
+                if atoms.calc is None:
+                    failed.append(
+                        f"{file},{i}: No calculator attached to atoms object."
+                    )
+                    continue
+                missing = next(
+                    (
+                        key
+                        for key in required_properties
+                        if key not in atoms.calc.results
+                    ),
+                    None,
+                )
+                if missing is not None:
+                    failed.append(f"{file},{i}: Missing {missing} result")
+                    continue
+                db.write(atoms, data=atoms.info)
+                natoms.append(len(atoms))
+                successful.append(f"{file},{i}")
 
     return db_file, natoms, successful, failed
 
 
-def launch_processing(data_dir, output_dir, num_workers):
+def launch_processing(
+    data_dir, output_dir, num_workers, *, required_properties=("energy", "forces")
+):
     """
     Driver script to launch processing of ASE atoms files into an ASE database.
     """
@@ -140,7 +160,9 @@ def launch_processing(data_dir, output_dir, num_workers):
     db_files = [output_dir / f"data.{i:04d}.aselmdb" for i in range(num_workers)]
     mp_args = [(db_files[i], chunked_files[i], i) for i in range(num_workers)]
     with mp.Pool(num_workers) as pool:
-        outputs = pool.map(write_ase_db, mp_args)
+        outputs = pool.map(
+            partial(write_ase_db, required_properties=required_properties), mp_args
+        )
 
     # Log results
     natoms = []

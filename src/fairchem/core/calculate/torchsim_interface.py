@@ -18,6 +18,7 @@ import torch
 from fairchem.core import pretrained_mlip
 from fairchem.core.calculate.ase_calculator import UMATask
 from fairchem.core.common.distutils import parse_device
+from fairchem.core.common.spin import SPIN_KEYS
 from fairchem.core.common.utils import setup_imports, setup_logging
 from fairchem.core.datasets.atomic_data import AtomicData
 from fairchem.core.units.mlip_unit.api.inference import (
@@ -114,7 +115,10 @@ class _SimStateConverter:
             state.system_idx,
             state.pbc,
             state.charge if state.has_extras("charge") else None,
-            state.spin if state.has_extras("spin") else None,
+            *(
+                getattr(state, key) if state.has_extras(key) else None
+                for key in SPIN_KEYS
+            ),
         )
         if any(value is not None and not torch.is_tensor(value) for value in owners):
             self.clear()
@@ -126,7 +130,7 @@ class _SimStateConverter:
             task_name,
             tuple(
                 (state.has_extras(name), name in state.system_extras)
-                for name in ("charge", "spin")
+                for name in ("charge", *SPIN_KEYS)
             ),
             None if state.cell is None else (state.cell.shape, state.cell.device),
         )
@@ -370,13 +374,20 @@ def _simstate_to_atomicdata_batch(
     nedges = torch.zeros(n_systems, dtype=torch.long, device=positions.device)
 
     charge = _system_integer_extra(sim_state, "charge", n_systems, 0, CHARGE_RANGE)
+    spin_key = (
+        "spin_multiplicity" if sim_state.has_extras("spin_multiplicity") else "spin"
+    )
     spin = _system_integer_extra(
         sim_state,
-        "spin",
+        spin_key,
         n_systems,
         DEFAULT_SPIN_OMOL if task_name == UMATask.OMOL else DEFAULT_SPIN,
         SPIN_RANGE,
     )
+    if spin_key == "spin_multiplicity" and sim_state.has_extras("spin"):
+        legacy = _system_integer_extra(sim_state, "spin", n_systems, 0, SPIN_RANGE)
+        if not torch.equal(spin, legacy):
+            raise ValueError("Conflicting spin multiplicity in TorchSim system extras")
 
     fixed = torch.zeros_like(atomic_numbers, dtype=torch.long)
     tags = torch.zeros_like(atomic_numbers, dtype=torch.long)

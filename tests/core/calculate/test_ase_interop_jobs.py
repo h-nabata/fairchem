@@ -515,3 +515,35 @@ def test_bfloat16_predictions_can_be_read_by_ase():
     atoms = _atoms()
     atoms.calc = FAIRChemCalculator(predictor, "omol")
     np.testing.assert_array_equal(atoms.get_forces(), forces.float().numpy())
+
+
+def test_multiplicity_reaches_uma_without_stale_aliases():
+    from fairchem.core.components.calculate.simulation_tools.trajectory import (
+        TrajectoryFrame,
+    )
+    from fairchem.core.datasets.atomic_data import AtomicData
+
+    predictor = BufferPredictor()
+    predictor.validate_atoms_data = validate_uma_atoms_data
+    predictor.predict = lambda data, requested_properties: {"energy": data.spin.float()}
+    atoms = _atoms()
+    del atoms.info["spin"]
+    atoms.info["spin_multiplicity"] = np.int64(3)
+    atoms.calc = FAIRChemCalculator(predictor, "omol")
+    assert atoms.get_potential_energy() == 3
+    assert "spin" not in atoms.info
+    assert TrajectoryFrame.from_atoms(atoms.copy(), 0).spin == 3
+    atoms.info["spin_multiplicity"] = 5
+    assert atoms.get_potential_energy() == 5
+    for key in ("spin_multiplicity", "spin"):
+        assert AtomicData.from_ase(atoms, r_data_keys=[key]).spin.item() == 5
+    atoms.info["spin"] = 5
+    assert atoms.get_potential_energy() == 5
+    atoms.info["spin_multiplicity"] = 5.0
+    with pytest.raises(TypeError, match="spin_multiplicity"):
+        atoms.get_potential_energy()
+    atoms.info["spin_multiplicity"] = 3
+    with pytest.raises(ValueError, match="Conflicting spin multiplicity"):
+        atoms.get_potential_energy()
+    with pytest.raises(ValueError, match="Conflicting spin multiplicity"):
+        AtomicData.from_ase(atoms, r_data_keys=["spin"])

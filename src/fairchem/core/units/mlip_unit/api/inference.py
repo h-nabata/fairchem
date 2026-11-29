@@ -15,6 +15,7 @@ from numbers import Integral, Real
 
 import torch  # - needed at runtime for dataclass field type resolution
 
+from fairchem.core.common.spin import resolve_spin_multiplicity
 from fairchem.core.common.utils import StrEnum
 from fairchem.core.units.mlip_unit.api.series_b import SeriesBSettings
 
@@ -87,16 +88,18 @@ def validate_uma_atoms_data(atoms, task_name: str, logger=None) -> None:
         atoms.info["charge"] = DEFAULT_CHARGE
 
     # Set spin defaults (OMOL uses spin=1, others use spin=0)
-    if "spin" not in atoms.info:
+    spin = resolve_spin_multiplicity(atoms.info)
+    if spin is None:
         if task_name == UMATask.OMOL.value:
-            atoms.info["spin"] = DEFAULT_SPIN_OMOL
+            spin = DEFAULT_SPIN_OMOL
             _logger.warning(
                 "task_name='omol' detected, but spin multiplicity is not set in "
                 "atoms.info. Defaulting to spin=1. Ensure spin is an integer "
                 "representing the spin multiplicity from 0 to 100."
             )
         else:
-            atoms.info["spin"] = DEFAULT_SPIN
+            spin = DEFAULT_SPIN
+        atoms.info["spin"] = spin
 
     # Validate charge range
     charge = atoms.info["charge"]
@@ -114,12 +117,6 @@ def validate_uma_atoms_data(atoms, task_name: str, logger=None) -> None:
         )
 
     # Validate spin range
-    spin = atoms.info["spin"]
-    if isinstance(spin, (bool, np.bool_)) or not isinstance(spin, (int, np.integer)):
-        raise TypeError(
-            f"Invalid type for spin: {type(spin)}. "
-            "Spin must be an integer representing the spin multiplicity."
-        )
     if not (SPIN_RANGE[0] <= spin <= SPIN_RANGE[1]):
         raise ValueError(
             f"Invalid value for spin: {spin}. "

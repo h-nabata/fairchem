@@ -31,6 +31,7 @@ from ase.io import read
 from fairchem.core.calculate import pretrained_mlip
 from fairchem.core.calculate.series_b_workflows import _release_failed_workflow
 from fairchem.core.common.distutils import parse_device
+from fairchem.core.common.spin import resolve_spin_multiplicity
 from fairchem.core.datasets.atomic_data import AtomicData
 from fairchem.core.units.mlip_unit.api.inference import (
     inference_settings_xpu,
@@ -566,7 +567,7 @@ def main(argv=None):
                 group = (
                     atoms.get_chemical_formula(),
                     atoms.info.get("charge", 0),
-                    atoms.info.get("spin", 1),
+                    resolve_spin_multiplicity(atoms.info, default=1),
                 )
                 energy = record["first_energy_eV"]
                 first, base = anchors.setdefault(group, (index, energy))

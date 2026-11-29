@@ -301,6 +301,18 @@ def test_isotopes_affect_mass_dependent_plan_only():
     assert atoms_hash(h, mass_dependent=True) != atoms_hash(d, mass_dependent=True)
 
 
+def test_spin_multiplicity_alias_preserves_case_identity():
+    oxygen = Atoms("O2", info={"spin": 3})
+    triplet = atoms_hash(oxygen)
+    oxygen.info = {"spin_multiplicity": np.int64(3)}
+    assert atoms_hash(oxygen) == triplet
+    oxygen.info["spin_multiplicity"] = 1
+    assert atoms_hash(oxygen) != triplet
+    oxygen.info["spin"] = 3
+    with pytest.raises(ValueError):
+        atoms_hash(oxygen)
+
+
 @pytest.mark.parametrize("seed", [True, False])
 def test_node_local_caches_with_optional_cuda_seed(tmp_path, monkeypatch, seed):
     for key in ("TORCHINDUCTOR_CACHE_DIR", "TRITON_CACHE_DIR"):

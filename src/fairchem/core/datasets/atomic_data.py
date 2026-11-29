@@ -29,6 +29,7 @@ from ase.geometry import wrap_positions
 from ase.stress import full_3x3_to_voigt_6_stress, voigt_6_to_full_3x3_stress
 from monty.dev import requires
 
+from fairchem.core.common.spin import SPIN_KEYS, resolve_spin_multiplicity
 from fairchem.core.common.utils import StrEnum
 from fairchem.core.graph.compute import canonicalize_external_edges
 from fairchem.core.graph.radius_graph_pbc import (
@@ -687,32 +688,31 @@ class AtomicData:
                 1, 3, 3
             )
 
-        # TODO another way to specify this is to specify a key. maybe total_charge
-        def integer_metadata(name):
-            if (
-                name in atoms.info
-                and (r_data_keys is None or name not in r_data_keys)
-                and not np.array_equal(atoms.info[name], 0)
-            ):
-                warnings.warn(
-                    f"Discarding nonzero ASE {name}; include {name!r} in r_data_keys to retain it",
-                    UserWarning,
-                    stacklevel=3,
-                )
-            value = (
-                atoms.info.get(name, 0)
-                if r_data_keys is not None and name in r_data_keys
-                else 0
-            )
+        def integer_metadata(name, value, selected):
+            if not selected:
+                if not np.array_equal(value, 0):
+                    warnings.warn(
+                        f"Discarding nonzero ASE {name}; include {name!r} in r_data_keys to retain it",
+                        UserWarning,
+                        stacklevel=3,
+                    )
+                value = 0
             if isinstance(value, (bool, np.bool_)) or not isinstance(value, Integral):
                 raise TypeError(f"atoms.info['{name}'] must be an integer")
             return torch.tensor([int(value)], dtype=torch.long, device="cpu")
 
-        charge, spin = integer_metadata("charge"), integer_metadata("spin")
+        keys = r_data_keys or ()
+        charge = integer_metadata(
+            "charge", atoms.info.get("charge", 0), "charge" in keys
+        )
+        read_spin = any(key in keys for key in SPIN_KEYS)
+        spin_value = (
+            resolve_spin_multiplicity(atoms.info, default=0)
+            if read_spin
+            else atoms.info.get("spin_multiplicity", atoms.info.get("spin", 0))
+        )
+        spin = integer_metadata("spin", spin_value, read_spin)
 
-        # NOTE: code assumes these are ints.. not tensors
-        # charge = atoms.info.get("charge", 0)
-        # spin = atoms.info.get("spin", 0)
         data = cls(
             pos=pos,
             atomic_numbers=atomic_numbers,

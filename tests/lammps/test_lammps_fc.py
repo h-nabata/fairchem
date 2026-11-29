@@ -255,6 +255,7 @@ def test_lammps_hydra_entrypoint_startup(monkeypatch, tmp_path):
         task_name,
         charge=0,
         spin=None,
+        spin_multiplicity=None,
         compute_stress=True,
     ):
         run_args.update(
@@ -264,6 +265,7 @@ def test_lammps_hydra_entrypoint_startup(monkeypatch, tmp_path):
                 "task_name": task_name,
                 "charge": charge,
                 "spin": spin,
+                "spin_multiplicity": spin_multiplicity,
             }
         )
 
@@ -286,6 +288,7 @@ def test_lammps_hydra_entrypoint_startup(monkeypatch, tmp_path):
             "lammps_fc.py",
             f"hydra.run.dir={tmp_path}",
             "hydra.output_subdir=null",
+            "spin_multiplicity=3",
         ]
         lammps_fc.main()
     finally:
@@ -296,6 +299,7 @@ def test_lammps_hydra_entrypoint_startup(monkeypatch, tmp_path):
     assert run_args["task_name"] == "omol"
     assert run_args["charge"] is None
     assert run_args["spin"] is None
+    assert run_args["spin_multiplicity"] == 3
     assert not hasattr(lammps_state["lmp"], "_predictor")
 
 

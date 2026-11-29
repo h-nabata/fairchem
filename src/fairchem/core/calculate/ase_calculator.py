@@ -25,6 +25,7 @@ from ase.constraints import FixAtoms
 from ase.stress import full_3x3_to_voigt_6_stress
 
 from fairchem.core.calculate import pretrained_mlip
+from fairchem.core.common.spin import SPIN_KEYS
 from fairchem.core.datasets.atomic_data import AtomicData
 from fairchem.core.units.mlip_unit.api.inference import (
     InferenceSettings,
@@ -177,7 +178,7 @@ def _model_input_changes(previous, atoms):
     # 1 and True must still pass that validation before using cached results.
     if any(
         type(previous.info.get(key)) is not type(atoms.info.get(key))
-        for key in ("charge", "spin")
+        for key in ("charge", *SPIN_KEYS)
     ) or not _metadata_equal(previous.info, atoms.info):
         return ["info"]
     if ("tags" in atoms.arrays or "tags" in previous.arrays) and not np.array_equal(
@@ -228,9 +229,9 @@ class FAIRChemCalculator(Calculator):
                 Can be one of 'omol', 'omat', 'oc20', 'odac', or 'omc'.
         Notes:
             - For models that require total charge and spin multiplicity (currently UMA models on omol mode), `charge`
-              and `spin` (corresponding to `spin_multiplicity`) are pulled from `atoms.info` during calculations.
+              and `spin_multiplicity` (also accepted as `spin`) are read from `atoms.info` during calculations.
                 - `charge` must be an integer representing the total charge on the system and can range from -100 to 100.
-                - `spin` must be an integer representing the spin multiplicity and can range from 0 to 100.
+                - Spin multiplicity (2S+1) is an integer. If both metadata keys are set, they must agree.
                 - If `task_name="omol"`, and `charge` or `spin` are not set in `atoms.info`, they will default to
                 charge=`0` and spin=`1`.
         """
@@ -373,7 +374,7 @@ class FAIRChemCalculator(Calculator):
 
         Notes:
             - `charge` must be an integer representing the total charge on the system and can range from -100 to 100.
-            - `spin` must be an integer representing the spin multiplicity and can range from 0 to 100.
+            - Spin multiplicity (2S+1) is an integer. If both metadata keys are set, they must agree.
             - For `task_name="omol"`, missing charge and spin default to 0 and 1, respectively.
             - `charge` and `spin` are currently only used for the `omol` head.
             - The `free_energy` is simply a copy of the `energy` and is not the actual electronic free energy.

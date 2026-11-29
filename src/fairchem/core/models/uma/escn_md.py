@@ -185,6 +185,25 @@ def validate_contiguous_channels(channels: list[int], name: str) -> tuple[int, i
     return sorted_channels[0], sorted_channels[-1] + 1
 
 
+def _balance_channel_values(channels, targets, natoms, batch):
+    # A system may contain tens of thousands of atoms. Accumulating the mean
+    # correction in FP32 makes even identical periodic replicas size-dependent.
+    values = channels.double()
+    if len(natoms) == 1:
+        sums = values.sum(dim=0, keepdim=True)
+    else:
+        sums = values.new_zeros((len(natoms), values.shape[1]))
+        sums.index_add_(0, batch, values)
+    if gp_utils.initialized():
+        # Every rank consumes the global correction, so its backward must also
+        # sum across ranks (unlike the final per-system energy reduction).
+        sums = gp_utils.all_reduce_sum_with_grad(sums)
+    corrections = (sums - targets) / natoms[:, None]
+    if len(natoms) != 1:
+        corrections = corrections[batch]
+    return (values - corrections).to(channels.dtype)
+
+
 def balance_channels_batched(
     emb: torch.Tensor,
     target: torch.Tensor,
@@ -217,27 +236,12 @@ def balance_channels_batched(
     reduced across the group with a differentiable all-reduce.
     """
     out_emb = emb.clone() if output is None else output
-    num_systems = len(natoms)
-    n_channels = end_idx - start_idx
-
-    # Batched extraction: [num_atoms, n_channels]
-    channels_to_balance = emb[:, 0, start_idx:end_idx]
-
-    # Batched sum: [num_systems, n_channels]
-    system_sums = torch.zeros(
-        num_systems, n_channels, device=emb.device, dtype=emb.dtype
+    out_emb[:, 0, start_idx:end_idx] = _balance_channel_values(
+        emb[:, 0, start_idx:end_idx],
+        (target.double() - target_offset)[:, None],
+        natoms,
+        batch,
     )
-    system_sums.index_add_(0, batch, channels_to_balance)
-
-    # Reduce partial sums across all graph parallel ranks
-    if gp_utils.initialized():
-        system_sums = gp_utils.all_reduce_sum_with_grad(system_sums)
-
-    # Batched correction: broadcast target to all channels
-    target_sums = (target - target_offset).unsqueeze(1).expand(-1, n_channels)
-    corrections = (system_sums - target_sums) / natoms.unsqueeze(1)
-
-    out_emb[:, 0, start_idx:end_idx] = channels_to_balance - corrections[batch]
     return out_emb
 
 
@@ -600,18 +604,14 @@ class eSCNMDBackbone(nn.Module, MOLEInterface):
                 ),
                 dim=-1,
             )
-            sums = selected.new_zeros((len(natoms), charge_width + spin_width))
-            sums.index_add_(0, batch, selected)
-            if gp_utils.initialized():
-                sums = gp_utils.all_reduce_sum_with_grad(sums)
             targets = torch.cat(
                 (
                     charge[:, None].expand(-1, charge_width),
-                    (spin - 1)[:, None].expand(-1, spin_width),
+                    (spin.double() - 1)[:, None].expand(-1, spin_width),
                 ),
                 dim=-1,
             )
-            balanced = selected - ((sums - targets) / natoms[:, None])[batch]
+            balanced = _balance_channel_values(selected, targets, natoms, batch)
             output = x_message_prime.clone()
             output[:, 0, charge_slice], output[:, 0, spin_slice] = balanced.split(
                 (charge_width, spin_width), dim=-1

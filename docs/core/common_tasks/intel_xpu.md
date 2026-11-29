@@ -60,11 +60,15 @@ predictor = pretrained_mlip.get_predict_unit(
     inference_settings="xpu",
 )
 atoms = molecule("H2O")
-atoms.info.update(charge=0, spin=1)
+atoms.info.update(charge=0, spin_multiplicity=1)
 atoms.calc = FAIRChemCalculator(predictor, task_name="omol")
 print(atoms.get_potential_energy())
 print(atoms.get_forces())
 ```
+
+For OMol, `spin_multiplicity` is $2S+1$. Use 1 for a singlet and 3 for a
+triplet. The legacy key `spin` remains supported. If both are supplied,
+their integer values must agree.
 
 The `xpu` preset uses the general PyTorch backend, internal neighbor graph v2,
 FP32 parameters, no TF32, no Nitro and eager execution. It merges the linear
@@ -87,9 +91,11 @@ preparing the model. An outer `torch.no_grad()` context is supported because the
 conservative prediction section explicitly enables gradients and then restores
 the caller's state.
 
-FP32 here describes the network's base precision. UMA intentionally accumulates
-system energies and virial terms in FP64. This branch preserves those sums
-and their gradients rather than silently reducing their precision. The
+FP32 here describes the network's base precision. UMA accumulates system
+energies and virial terms in FP64. The fork also computes each structure's
+charge and spin channel corrections in FP64 before returning the corrected
+channels in the network dtype. This reduces accumulation error when a
+periodic cell is replicated many times. The
 validation script probes FP64 `index_add` and its backward operation as well
 as reporting the device's `has_fp64` property when available.
 
