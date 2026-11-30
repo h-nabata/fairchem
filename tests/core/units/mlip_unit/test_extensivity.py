@@ -28,18 +28,18 @@ from fairchem.core.units.mlip_unit.api.inference import InferenceSettings
 @pytest.mark.parametrize(
     "dtype,num_tol,charge",
     [
-        (torch.float32, 1e-5, 0.0),
-        (torch.float64, 1e-11, 0.0),
+        (torch.float32, 1e-5, 0),
+        (torch.float64, 1e-11, 0),
         pytest.param(
             torch.float32,
             1e-5,
-            1.0,
+            1,
             marks=pytest.mark.xfail(reason="Known issue with UMA approach"),
         ),
         pytest.param(
             torch.float64,
             1e-11,
-            1.0,
+            1,
             marks=pytest.mark.xfail(reason="Known issue with UMA approach"),
         ),
     ],

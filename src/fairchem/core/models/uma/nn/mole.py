@@ -96,6 +96,9 @@ class MOLEGlobals:
         default_factory=dict, init=False, repr=False, compare=False
     )
 
+    # Planning reads row counts on the host and keeps a cache per execution
+    # stream. Keep those operations outside Dynamo's numerical graphs.
+    @torch.compiler.disable
     def row_layout(self, start: int, rows: int, device):
         sizes = self.mole_sizes
         if not hasattr(self, "_padded_plans"):

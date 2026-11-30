@@ -145,6 +145,7 @@ jobs:
             'tests/core/graph/test_periodic_topology_regressions.py::test_short_periodic_bond_with_large_common_origin[xpu-cached]' \
             tests/core/models/uma/test_xpu_kernel_device_scope.py::test_native_xpu1_kernels_with_xpu0_current \
             tests/core/models/uma/test_xpu_radial_kernels.py::test_actual_xpu_forward_force_and_hvp \
+            tests/core/models/uma/test_moe_routing_memory.py::test_compiled_xpu_mole_preserves_routing_when_row_counts_change \
             tests/core/models/uma/test_portable_fused_backend.py::test_xpu_csr_cache_cross_stream_reuse \
             tests/core/units/mlip_unit/test_inference_runtime.py::test_xpu_numeric_graph_values_gradients_and_two_submission_streams
           python -m pytest -q --junitxml=results/mole.xml \

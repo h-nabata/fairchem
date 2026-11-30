@@ -376,7 +376,13 @@ def stress_geometry_risks(pos, cell, atom_batch, edge_index=None, cell_offsets=N
         cell_risk = large_cell.any(dim=(1, 2))
         if image_risk is not None:
             cell_risk = cell_risk | image_risk
-        cell_risk.scatter_reduce_(0, atom_batch.long(), large_coords.any(-1), "amax")
+        # XPU scatter-reduce requires a numeric dtype. Integer amax of
+        # the 0/1 flags is the same per-system OR.
+        risk_dtype = torch.int32 if cell.device.type == "xpu" else torch.bool
+        cell_risk = cell_risk.to(risk_dtype)
+        cell_risk.scatter_reduce_(
+            0, atom_batch.long(), large_coords.any(-1).to(risk_dtype), "amax"
+        )
     if cell.device.type != "cpu":
         # One transfer selects native/wide edge geometry and ordinary/local
         # virials for the batch, including the all-local fast path.
@@ -390,7 +396,7 @@ def stress_geometry_risks(pos, cell, atom_batch, edge_index=None, cell_offsets=N
             return wide_images, num_local != 0
     elif bool(cell_risk.all()):
         return wide_images, True
-    return wide_images, cell_risk
+    return wide_images, cell_risk.bool()
 
 
 def external_edge_geometry(pos, edges, cell, cells, counts, *, _wide_images=None):
