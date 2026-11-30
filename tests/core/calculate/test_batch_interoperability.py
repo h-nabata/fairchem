@@ -13,7 +13,7 @@ import pickle
 import weakref
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
-from threading import Event
+from threading import Barrier, Event, local
 from types import SimpleNamespace
 
 import numpy as np
@@ -938,6 +938,39 @@ def test_device_pool_compares_projected_work_for_the_requested_property_mix():
         pool._rates[1][profile] = 10
         pool.submit([_structure()]).result(timeout=5)
     assert created == [torch.device("cpu:0")]
+
+
+def test_device_pool_does_not_schedule_from_first_forward_latency(monkeypatch):
+    clock = local()
+    cold_forwards = Barrier(2)
+    called = []
+    monkeypatch.setattr(
+        batched_inference, "perf_counter", lambda: getattr(clock, "now", 0)
+    )
+
+    class Predictor(HarmonicPredictor):
+        def predict(self, data):
+            first = not self.calls
+            if first:
+                cold_forwards.wait(timeout=5)
+            ordinal = self.device.index
+            clock.now = getattr(clock, "now", 0) + (
+                100 if first and ordinal == 0 else 1
+            )
+            called.append(ordinal)
+            return super().predict(data)
+
+    item = _structure()
+    with IndependentDevicePool(Predictor, ["cpu:0", "cpu:1"]) as pool:
+        first = pool.submit([item])
+        second = pool.submit([item])
+        first.result(timeout=10)
+        second.result(timeout=10)
+        for _ in range(2):
+            pool.submit([item]).result(timeout=10)
+
+    assert sorted(called[:2]) == [0, 1]
+    assert called[2:] == [0, 1]
 
 
 def test_custom_metadata_copy_must_use_admitted_tensor_views():
