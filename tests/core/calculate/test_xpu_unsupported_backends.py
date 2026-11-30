@@ -50,7 +50,14 @@ def test_ray_server_rejects_xpu_before_starting_ray(num_gpus, monkeypatch):
 
 @pytest.mark.skipif(not batch_server.ray_installed, reason="Ray is optional")
 def test_existing_ray_server_cannot_be_replaced_with_xpu(monkeypatch):
-    record = SimpleNamespace(options_kwargs={"ray_actor_options": {"num_gpus": 1}})
+    record = batch_server._DeployedApp(
+        deployment=Mock(),
+        options_kwargs={"ray_actor_options": {"num_gpus": 1}},
+        bind_args=(object(),),
+        bind_kwargs={},
+        route_prefix="/xpu-test-server",
+        batch_config=batch_server.BatchConfig(),
+    )
     monkeypatch.setitem(batch_server._DEPLOYED_APPS, "xpu-test-server", record)
     ray_put = Mock(side_effect=AssertionError("must not serialize the XPU model"))
     monkeypatch.setattr(batch_server.ray, "put", ray_put)

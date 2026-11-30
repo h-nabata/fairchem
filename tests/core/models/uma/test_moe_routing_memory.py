@@ -410,6 +410,29 @@ def test_merge_requires_exact_element_ratio_and_pnorm_system_count():
         )
 
 
+@pytest.mark.skipif(not torch.xpu.is_available(), reason="requires XPU")
+def test_compiled_xpu_mole_preserves_routing_when_row_counts_change():
+    device = torch.device("xpu", torch.xpu.current_device())
+    coefficients = torch.randn(3, 2, device=device, requires_grad=True)
+    state = MOLEGlobals(coefficients, torch.tensor([2, 3, 2]))
+    layer = MOLE(2, 4, 5, state, bias=True).to(device)
+    compiled = torch.compile(layer, backend="eager", dynamic=True)
+    x = torch.randn(7, 4, device=device, requires_grad=True)
+
+    for counts in ([2, 3, 2], [3, 1, 3]):
+        state.mole_sizes.copy_(torch.tensor(counts))
+        actual = compiled(x)
+        expected = layer(x)
+        torch.testing.assert_close(actual, expected)
+        variables = (x, coefficients, *layer.parameters())
+        for result, reference in zip(
+            torch.autograd.grad(actual.square().sum(), variables),
+            torch.autograd.grad(expected.square().sum(), variables),
+            strict=True,
+        ):
+            torch.testing.assert_close(result, reference)
+
+
 def test_grouped_mole_chunk_preserves_routing_gradients():
     sizes = torch.tensor([4, 2, 0, 5, 3])
     coefficients = torch.randn(5, 3, dtype=torch.float64, requires_grad=True)
