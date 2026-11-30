@@ -95,13 +95,20 @@ def source_cloud(
     """
     device = atom_pos.device
     if prune is None:
-        counts = torch.repeat_interleave(cells_per_image, natoms)
+        # Read the small system metadata once. Both expansion lengths are
+        # then known, so repeat_interleave need not synchronize to infer them.
+        sizes = torch.stack((cells_per_image, natoms), dim=1).tolist()
+        counts = torch.repeat_interleave(
+            cells_per_image, natoms, output_size=len(atom_pos)
+        )
         sources = torch.repeat_interleave(
-            torch.arange(len(atom_pos), device=device), counts
+            torch.arange(len(atom_pos), device=device),
+            counts,
+            output_size=sum(count * n for count, n in sizes),
         )
         images = []
         start = 0
-        for count, n in zip(cells_per_image.tolist(), natoms.tolist(), strict=True):
+        for count, n in sizes:
             images.append(torch.arange(start, start + count, device=device).repeat(n))
             start += count
         images = torch.cat(images)

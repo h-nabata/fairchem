@@ -519,7 +519,8 @@ class IndependentDevicePool:
                         backend = getattr(torch, tensor.device.type)
                         tensor.record_stream(backend.current_stream(tensor.device))
                         recorded.add(id(tensor))
-            if self._workers[worker] is None:
+            cold_worker = self._workers[worker] is None
+            if cold_worker:
                 predictor = self._factory(device)
                 if (
                     hasattr(predictor, "device")
@@ -558,6 +559,10 @@ class IndependentDevicePool:
                 completed = backend.Event()
                 completed.record(backend.current_stream(device))
                 completed.synchronize()
+            # First-use compilation or kernel initialization can dominate the
+            # forward timing and leave an otherwise fast worker idle forever.
+            if cold_worker:
+                return results
             rate = max(1e-9, perf_counter() - start) / units
             with self._lock:
                 rates = self._rates[worker]

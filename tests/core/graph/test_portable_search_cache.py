@@ -27,6 +27,39 @@ from fairchem.core.graph.portable_search import integer_cartesian_table, source_
 from fairchem.core.graph.radius_graph_pbc import radius_graph_pbc_v2
 
 
+@pytest.mark.parametrize(
+    "device",
+    [
+        "cpu",
+        pytest.param(
+            "xpu",
+            marks=pytest.mark.skipif(
+                not torch.xpu.is_available(), reason="requires Intel XPU"
+            ),
+        ),
+    ],
+)
+def test_source_cloud_keeps_ragged_atom_image_order(device):
+    positions = torch.arange(9, dtype=torch.float32, device=device).reshape(3, 3)
+    offsets = torch.arange(18, dtype=torch.float32, device=device).reshape(6, 3)
+    sources, images, cloud = source_cloud(
+        positions,
+        None,
+        None,
+        offsets,
+        None,
+        torch.tensor([2, 1, 3], device=device),
+        torch.tensor([2, 0, 1], dtype=torch.int32, device=device),
+    )
+    expected_sources = torch.tensor([0, 0, 1, 1, 2, 2, 2], device=device)
+    expected_images = torch.tensor([0, 1, 0, 1, 3, 4, 5], device=device)
+    torch.testing.assert_close(sources, expected_sources, atol=0, rtol=0)
+    torch.testing.assert_close(images, expected_images, atol=0, rtol=0)
+    torch.testing.assert_close(
+        cloud, positions[expected_sources] + offsets[expected_images], atol=0, rtol=0
+    )
+
+
 def _data(atoms):
     return atomicdata_list_to_batch(
         [AtomicData.from_ase(a, task_name="omol") for a in atoms]
