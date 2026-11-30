@@ -27,9 +27,8 @@ from fairchem.core.graph.portable_search import integer_cartesian_table, source_
 from fairchem.core.graph.radius_graph_pbc import radius_graph_pbc_v2
 
 
-@pytest.mark.parametrize(
-    "device",
-    [
+@pytest.fixture(
+    params=[
         "cpu",
         pytest.param(
             "xpu",
@@ -37,9 +36,14 @@ from fairchem.core.graph.radius_graph_pbc import radius_graph_pbc_v2
                 not torch.xpu.is_available(), reason="requires Intel XPU"
             ),
         ),
-    ],
+    ]
 )
-def test_source_cloud_keeps_ragged_atom_image_order(device):
+def cloud_device(request):
+    return request.param
+
+
+def test_source_cloud_keeps_ragged_atom_image_order(cloud_device):
+    device = cloud_device
     positions = torch.arange(9, dtype=torch.float32, device=device).reshape(3, 3)
     offsets = torch.arange(18, dtype=torch.float32, device=device).reshape(6, 3)
     sources, images, cloud = source_cloud(
@@ -57,6 +61,42 @@ def test_source_cloud_keeps_ragged_atom_image_order(device):
     torch.testing.assert_close(images, expected_images, atol=0, rtol=0)
     torch.testing.assert_close(
         cloud, positions[expected_sources] + offsets[expected_images], atol=0, rtol=0
+    )
+
+
+@pytest.mark.parametrize("n,count", [(3, 5), (0, 3), (2, 0)])
+def test_single_source_cloud_matches_gathered_coordinates_and_gradients(
+    n, count, cloud_device
+):
+    device = cloud_device
+    # Strided positions and higher-precision offsets also exercise promotion.
+    positions = torch.arange(6 * n, dtype=torch.float32, device=device).reshape(n, 6)[
+        :, ::2
+    ]
+    offsets = torch.arange(3 * count, dtype=torch.float64, device=device).reshape(
+        count, 3
+    )
+    inputs = (positions.requires_grad_(), offsets.requires_grad_())
+    sources, images, cloud = source_cloud(
+        positions,
+        None,
+        None,
+        offsets,
+        None,
+        torch.tensor([count], device=device),
+        torch.tensor([n], device=device),
+    )
+    expected_sources = torch.tensor(
+        [i for i in range(n) for _ in range(count)], dtype=torch.long, device=device
+    )
+    expected_images = torch.arange(count, device=device).repeat(n)
+    expected = positions[expected_sources] + offsets[expected_images]
+    torch.testing.assert_close(sources, expected_sources)
+    torch.testing.assert_close(images, expected_images)
+    torch.testing.assert_close(cloud, expected)
+    torch.testing.assert_close(
+        torch.autograd.grad(cloud.square().sum(), inputs),
+        torch.autograd.grad(expected.square().sum(), inputs),
     )
 
 

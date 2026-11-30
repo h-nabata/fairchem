@@ -726,39 +726,24 @@ def _cell_candidates(
     grid_size = grid_max - grid_min + 1
     grid_length = grid_size[:, 0] * grid_size[:, 1] * grid_size[:, 2]
     # Offset between grids for each image
-    grid_offset = torch.cat(
-        [torch.tensor([0], device=device), torch.cumsum(grid_length, dim=0)], dim=0
-    )
-
-    num_grid_cells = torch.sum(grid_length)
+    grid_offset = torch.cat((grid_length.new_zeros(1), grid_length.cumsum(0)))
+    num_grid_cells = grid_offset[-1]
 
     # Subtract the minimum grid index so they are zero indexed
     source_atom_grid = source_atom_grid - grid_min[source_atom_image]
     target_atom_grid = target_atom_grid - grid_min[target_atom_image]
 
-    # Compute the grid id which is a combination of the grid indices in the x,y,z directions
-    # Grid id is x + y*grid_size[0] + z*grid_size[0]*grid_size[1] + offset
-    source_atom_grid_size = grid_size[source_atom_image]
-    source_atom_grid_offset = grid_offset[source_atom_image]
-    source_atom_grid_id = (
-        source_atom_grid[:, 0]
-        + source_atom_grid[:, 1] * source_atom_grid_size[:, 0]
-        + source_atom_grid[:, 2]
-        * source_atom_grid_size[:, 0]
-        * source_atom_grid_size[:, 1]
-    )
-    source_atom_grid_id = source_atom_grid_id + source_atom_grid_offset
+    def grid_ids(grid, size, systems):
+        x, y, z = grid.unbind(-1)
+        return x + size[:, 0] * (y + size[:, 1] * z) + grid_offset[systems]
 
-    target_atom_grid_size = grid_size[target_atom_image]
-    target_atom_grid_offset = grid_offset[target_atom_image]
-    target_atom_grid_id = (
-        target_atom_grid[:, 0]
-        + target_atom_grid[:, 1] * target_atom_grid_size[:, 0]
-        + target_atom_grid[:, 2]
-        * target_atom_grid_size[:, 0]
-        * target_atom_grid_size[:, 1]
+    source_atom_grid_id = grid_ids(
+        source_atom_grid, grid_size[source_atom_image], source_atom_image
     )
-    target_atom_grid_id = target_atom_grid_id + target_atom_grid_offset
+    target_atom_grid_size = grid_size[target_atom_image]
+    target_atom_grid_id = grid_ids(
+        target_atom_grid, target_atom_grid_size, target_atom_image
+    )
 
     # Keep only occupied cells. A dense [all cells, maximum occupancy]
     # table scales with vacuum volume and the densest cell in any system.
@@ -771,17 +756,10 @@ def _cell_candidates(
 
     # How many grid cells do we need to include in each direction given the search radius?
     padding_size = math.floor(radius / grid_resolution) + 1 if legacy_order else 2
-    num_padding_grid_cells = (
-        (2 * padding_size + 1) * (2 * padding_size + 1) * (2 * padding_size + 1)
+    padding_offsets = _borrow_integer_cartesian_table(
+        padding_size, padding_size, padding_size, device
     )
-
-    padding_offsets = (
-        _borrow_integer_cartesian_table(
-            padding_size, padding_size, padding_size, device
-        )
-        .unsqueeze(0)
-        .expand(batch_size, -1, -1)
-    )
+    num_padding_grid_cells = len(padding_offsets)
 
     strides = torch.stack(
         (
@@ -805,18 +783,18 @@ def _cell_candidates(
     for start in range(0, len(target_atom_pos), tile):
         rows = slice(start, start + tile)
         systems = target_atom_image[rows]
-        grid_index = target_atom_grid[rows, None] + padding_offsets[systems]
+        grid_index = target_atom_grid[rows, None] + padding_offsets
         in_bounds = (
             (grid_index >= 0) & (grid_index < target_atom_grid_size[rows, None])
         ).all(-1)
         if not legacy_order:
             relative = target_grid_float[rows] - grid_min[systems]
-            delta = (grid_index - relative[:, None]).clamp_min(0) + (
-                relative[:, None] - grid_index - 1
-            ).clamp_min(0)
+            # Reuse the tile's distance buffer through the cutoff comparison.
+            delta = (grid_index - relative[:, None]).clamp_min_(0)
+            delta.add_((relative[:, None] - grid_index).sub_(1).clamp_min_(0))
             margin = 64 * torch.finfo(atom_pos.dtype).eps * (relative.abs() + 1)
-            nearest = (delta - margin[:, None]).clamp_min_(0) * grid_resolution
-            in_bounds &= nearest.square().sum(-1) <= radius * radius
+            delta.sub_(margin[:, None]).clamp_min_(0).mul_(grid_resolution)
+            in_bounds &= delta.square_().sum(-1) <= radius * radius
             del delta
         del grid_index
         keys = target_atom_grid_id[rows, None] + padding_ids[systems]
@@ -855,9 +833,10 @@ def _cell_candidates(
             keep = squared <= radius * radius
             if not include_zero_distance:
                 keep &= squared != 0
-            source_parts.append(source[keep])
-            target_parts.append(target[keep])
-            squared_parts.append(squared[keep])
+            kept = keep.nonzero().flatten()
+            source_parts.append(source.index_select(0, kept))
+            target_parts.append(target.index_select(0, kept))
+            squared_parts.append(squared.index_select(0, kept))
     if not source_parts:
         empty = torch.empty(0, dtype=torch.long, device=device)
         return empty, empty, atom_pos.new_empty(0)

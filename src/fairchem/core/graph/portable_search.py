@@ -95,6 +95,13 @@ def source_cloud(
     """
     device = atom_pos.device
     if prune is None:
+        if len(natoms) == 1:
+            # The shapes already give both counts. Broadcasting coordinates
+            # directly avoids gathering two full clouds before adding them.
+            n, count = len(atom_pos), len(pbc_offsets)
+            sources = torch.arange(n, device=device).repeat_interleave(count)
+            images = torch.arange(count, device=device).repeat(n)
+            return sources, images, (atom_pos[:, None] + pbc_offsets).flatten(0, 1)
         # Read the small system metadata once. Both expansion lengths are
         # then known, so repeat_interleave need not synchronize to infer them.
         sizes = torch.stack((cells_per_image, natoms), dim=1).tolist()
@@ -102,9 +109,7 @@ def source_cloud(
             cells_per_image, natoms, output_size=len(atom_pos)
         )
         sources = torch.repeat_interleave(
-            torch.arange(len(atom_pos), device=device),
-            counts,
-            output_size=sum(count * n for count, n in sizes),
+            counts.long(), output_size=sum(count * n for count, n in sizes)
         )
         images = []
         start = 0
