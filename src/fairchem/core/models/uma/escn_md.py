@@ -799,6 +799,15 @@ class eSCNMDBackbone(nn.Module, MOLEInterface):
                 node_partition=node_partition,
                 neighbor_cache=getattr(self, "_neighbor_cache", None),
                 graph_search_method=getattr(self, "graph_search_method", "cell"),
+                # Random edge frames attach to edges in traversal order.
+                # Preserve seeded upstream training on bounded, ordinary cells.
+                preserve_cell_order=(
+                    self.training
+                    and torch.are_deterministic_algorithms_enabled()
+                    and getattr(self, "graph_edge_order", "original") == "original"
+                    and getattr(self, "graph_search_method", "cell") == "cell"
+                    and getattr(self, "_neighbor_cache", None) is None
+                ),
             )
         else:
             # this assume edge_index is provided

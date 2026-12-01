@@ -321,3 +321,26 @@ def test_neighbor_cap_does_not_pad_low_degree_atoms_to_largest_degree():
     # The old distance/index sorting matrices have 2000 * 256 entries each.
     # Only the last atom needs sorting; all other temporary sizes stay linear.
     assert sizes.largest_numel < 20_000
+
+
+def test_seeded_training_cell_order_bounds_the_unpruned_cloud(monkeypatch):
+    atoms = Atoms("Si2", positions=[[1, 2, 3], [2, 2, 3]], cell=[10] * 3, pbc=True)
+    data = AtomicData.from_ase(atoms)
+    origin = graph_module.source_cloud
+    prune_cutoffs = []
+
+    def observe(*args, **kwargs):
+        prune_cutoffs.append(kwargs["prune"])
+        return origin(*args, **kwargs)
+
+    monkeypatch.setattr(graph_module, "source_cloud", observe)
+    # There are 27 periodic images for each of the two input atoms.
+    for limit in (54, 53):
+        monkeypatch.setattr(graph_module, "_CELL_PAIR_TILE", limit)
+        edges, offsets, neighbors = graph_module.radius_graph_pbc_v2(
+            data, 2.0, 20, _preserve_cell_order=True
+        )
+        assert edges.shape == (2, 2)
+        assert offsets.shape == (2, 3)
+        assert neighbors.tolist() == [2]
+    assert prune_cutoffs == [None, 2.0]

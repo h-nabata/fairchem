@@ -569,6 +569,7 @@ def generate_graph(
     graph_search_method: str = "cell",
     *,
     geometry_only: bool = False,
+    preserve_cell_order: bool = False,
 ) -> dict:
     """Generate a graph representation from atomic structure data.
 
@@ -583,6 +584,8 @@ def generate_graph(
         enforce_max_neighbors_strictly (bool): Whether to strictly enforce the maximum number of neighbors.
         radius_pbc_version: the version of radius_pbc impl (1, 2, or 3 for NVIDIA)
         pbc (list[bool]): The periodic boundary conditions in 3 dimensions, defaults to [True,True,True] for 3D pbc
+        preserve_cell_order (bool): Use upstream cell traversal for bounded, uncached
+            version-2 graphs during deterministic UMA training.
         node_partition (torch.Tensor | None): The partitioning of the nodes (atoms) for distributed inference. If provided, returned graph will be filtered to keep only edges where the target atom (edge_index[1,:]) belongs to the current rank's partition.
 
     Returns:
@@ -660,6 +663,7 @@ def generate_graph(
             pbc=pbc,
             method=graph_search_method,
             _frame=frame,
+            _preserve_cell_order=preserve_cell_order,
         )
     else:
         if graph_search_method != "cell":

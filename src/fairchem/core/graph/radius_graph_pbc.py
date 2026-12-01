@@ -857,6 +857,7 @@ def radius_graph_pbc_v2(
     method: str = "cell",
     include_zero_distance: bool = False,
     _frame=None,
+    _preserve_cell_order: bool = False,
 ):
     radius, max_num_neighbors_threshold, enforce_max_neighbors_strictly = (
         validate_graph_parameters(
@@ -945,6 +946,12 @@ def radius_graph_pbc_v2(
     else:
         target_atom_pos = atom_pos
         target_atom_image = data_batch_idxs
+
+    if _preserve_cell_order and method == "cell":
+        # The historical traversal sorts an unpruned atom/image cloud. Only
+        # opt into that scratch when it fits within one existing pair tile.
+        images = max(counts) if any(pbc) else 1
+        legacy_order |= len(atom_pos) * images <= _CELL_PAIR_TILE
 
     if any(pbc):
         source_atom_index, pbc_cell_index, source_atom_pos = source_cloud(
