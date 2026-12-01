@@ -501,3 +501,34 @@ def test_integer_and_neighbor_cache_cross_xpu_streams():
     torch.xpu.synchronize(device)
     torch.testing.assert_close(read_table, table)
     assert _tuples(actual) == _tuples(expected)
+
+
+@pytest.mark.parametrize("n,images", [(1215, 27), (2, 32771)])
+def test_pruned_source_cloud_across_tile_boundaries(cloud_device, n, images):
+    device = cloud_device
+    positions = torch.zeros(n, 3, device=device, requires_grad=True)
+    offsets = torch.zeros(images, 3, device=device)
+    # Retain only the first and last periodic image, including the tail tile.
+    offsets[1:-1, 0] = 10
+    offsets.requires_grad_()
+    src, img, coordinates = source_cloud(
+        positions,
+        positions[:1],
+        torch.zeros(1, device=device, dtype=torch.long),
+        offsets,
+        None,
+        torch.tensor([images], device=device),
+        torch.tensor([n], device=device),
+        prune=1.0,
+    )
+    torch.testing.assert_close(src, torch.arange(n, device=device).repeat_interleave(2))
+    torch.testing.assert_close(
+        img, torch.tensor([0, images - 1], device=device).repeat(n)
+    )
+    grad_pos, grad_offsets = torch.autograd.grad(
+        coordinates.sum(), (positions, offsets)
+    )
+    torch.testing.assert_close(grad_pos, torch.full_like(positions, 2))
+    expected = torch.zeros_like(offsets)
+    expected[[0, -1]] = n
+    torch.testing.assert_close(grad_offsets, expected)

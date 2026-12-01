@@ -46,64 +46,91 @@ def _packed(coefficient):
 
 
 @triton.jit
-def _edge_slabs(
+def _slab_row(g0, g1, g2, edge, coefficient, channels: tl.constexpr):
+    slab, row = _packed(coefficient)
+    return tl.where(
+        slab == 0,
+        g0 + (edge * 3 + row) * channels,
+        tl.where(
+            slab == 1,
+            g1 + (edge * 4 + row) * channels,
+            g2 + (edge * 2 + row) * channels,
+        ),
+    )
+
+
+@triton.jit
+def _row_block(row):
+    first = tl.where(row == 0, 0, tl.where(row < 4, 1, 4))
+    width = tl.where(row == 0, 1, tl.where(row < 4, 3, 5))
+    base = tl.where(row == 0, 0, tl.where(row < 4, 1, 10))
+    return first, width, base
+
+
+@triton.jit
+def _edge_slabs(G0, G1, G2, W, INDEX, NODE, C: tl.constexpr, BLOCK: tl.constexpr):
+    edge = tl.program_id(0).to(tl.int64)
+    row = tl.program_id(1)
+    lane = tl.arange(0, BLOCK)
+    atom = tl.load(INDEX + edge).to(tl.int64)
+    first, width, base = _row_block(row)
+    block = W + edge * 35 + base
+    output = tl.full((BLOCK,), 0, tl.float32)
+    for j in tl.static_range(5):
+        source = _slab_row(G0, G1, G2, edge, first + j, C)
+        feature = tl.load(source + lane, (lane < C) & (width > j), 0)
+        weight = tl.load(block + (row - first) * width + j, width > j, 0)
+        output += weight * feature
+    tl.atomic_add(NODE + (atom * 9 + row) * C + lane, output, lane < C, sem="relaxed")
+
+
+@triton.jit(do_not_specialize=["edges"], do_not_specialize_on_alignment=["edges"])
+def _edge_slabs_adjoint(
     G0,
     G1,
     G2,
     W,
     INDEX,
-    NODE,
+    GRAD,
     D0,
     D1,
     D2,
     DW,
+    edges,
     C: tl.constexpr,
     BLOCK: tl.constexpr,
-    BACKWARD: tl.constexpr,
+    EDGE_TILE: tl.constexpr,
 ):
-    edge = tl.program_id(0).to(tl.int64)
+    # The adjoint writes disjoint edge gradients. Group edges within a workgroup
+    # and reduce each Wigner coefficient across channels independently.
+    edge = tl.program_id(0).to(tl.int64) * EDGE_TILE + tl.arange(0, EDGE_TILE)
     row = tl.program_id(1)
     lane = tl.arange(0, BLOCK)
-    atom = tl.load(INDEX + edge).to(tl.int64)
-    first = tl.where(row == 0, 0, tl.where(row < 4, 1, 4))
-    width = tl.where(row == 0, 1, tl.where(row < 4, 3, 5))
-    base = tl.where(row == 0, 0, tl.where(row < 4, 1, 10))
-    block = W + edge * 35 + base
-    output = tl.full((BLOCK,), 0, tl.float32)
-    if BACKWARD:
-        incoming = tl.load(NODE + (atom * 9 + row) * C + lane, lane < C, 0)
+    live = edge < edges
+    mask = live[:, None] & (lane[None, :] < C)
+    atom = tl.load(INDEX + edge, live, 0).to(tl.int64)
+    first, width, base = _row_block(row)
+    local_row = row - first
+    weight_base = edge * 35 + base
+    node_base = (atom * 9 + first) * C
+    incoming = tl.load(
+        GRAD + (node_base + local_row * C)[:, None] + lane[None, :], mask, 0
+    )
+    out = tl.full((EDGE_TILE, BLOCK), 0, tl.float32)
     for j in tl.static_range(5):
-        valid = ((lane < C) & (width > j)).to(tl.int1)
-        slab, idx = _packed(first + j)
-        source = tl.where(
-            slab == 0,
-            G0 + edge * (3 * C),
-            tl.where(slab == 1, G1 + edge * (4 * C), G2 + edge * (2 * C)),
+        valid = mask & (width > j)
+        source = _slab_row(G0, G1, G2, edge, first + j, C)
+        feature = tl.load(source[:, None] + lane[None, :], valid, 0)
+        tl.store(
+            DW + weight_base + local_row * width + j,
+            tl.sum(incoming * feature, 1),
+            live & (width > j),
         )
-        feature = tl.load(source + idx * C + lane, valid, 0)
-        wij = (row - first) * width + j
-        if BACKWARD:
-            tl.store(
-                DW + edge * 35 + base + wij, tl.sum(incoming * feature, 0), width > j
-            )
-            weight = tl.load(block + j * width + row - first, width > j, 0)
-            value = tl.load(NODE + (atom * 9 + first + j) * C + lane, valid, 0)
-        else:
-            weight = tl.load(block + wij, width > j, 0)
-            value = feature
-        output += weight * value
-    if BACKWARD:
-        slab, idx = _packed(row)
-        out = tl.where(
-            slab == 0,
-            D0 + edge * (3 * C),
-            tl.where(slab == 1, D1 + edge * (4 * C), D2 + edge * (2 * C)),
-        )
-        tl.store(out + idx * C + lane, output, lane < C)
-    else:
-        tl.atomic_add(
-            NODE + (atom * 9 + row) * C + lane, output, lane < C, sem="relaxed"
-        )
+        weight = tl.load(W + weight_base + j * width + local_row, live & (width > j), 0)
+        value = tl.load(GRAD + (node_base + j * C)[:, None] + lane[None, :], valid, 0)
+        out += weight[:, None] * value
+    dest = _slab_row(D0, D1, D2, edge, row, C)
+    tl.store(dest[:, None] + lane[None, :], out, mask)
 
 
 def _validate(g0, g1, g2, w, target, nodes, channels):
@@ -147,13 +174,8 @@ def scatter(
             _edge_slabs[(edges, 9)](
                 *values,
                 result,
-                g0,
-                g1,
-                g2,
-                w,
                 channels,
                 triton.next_power_of_2(channels),
-                False,
                 num_warps=4,
                 enable_fp_fusion=False,
             )
@@ -193,12 +215,14 @@ def _adjoint(
     if target.numel():
         values = [a.resolve_neg().contiguous() for a in (g0, g1, g2, w, target, grad)]
         with torch.xpu.device(grad.device):
-            _edge_slabs[(target.numel(), 9)](
+            edge_tile = 8 if channels == 128 else 1
+            _edge_slabs_adjoint[(triton.cdiv(target.numel(), edge_tile), 9)](
                 *values,
                 *outputs,
+                target.numel(),
                 channels,
                 triton.next_power_of_2(channels),
-                True,
+                edge_tile,
                 num_warps=4,
                 enable_fp_fusion=False,
             )

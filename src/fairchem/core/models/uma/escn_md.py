@@ -79,6 +79,7 @@ from fairchem.core.models.uma.outputs import (
 )
 from fairchem.core.models.utils.irreps import cg_change_mat, irreps_sum
 from fairchem.core.units.mlip_unit.api.inference import (
+    validate_checkpoint_chunk_size,
     validate_uma_atoms_data,
 )
 from fairchem.core.units.mlip_unit.mlip_unit import OutputSpec, Task
@@ -368,6 +369,7 @@ class eSCNMDBackbone(nn.Module, MOLEInterface):
         neighbor_cache_max_bytes: int | None = None,
         compact_angular_weights: bool = False,
         radial_layer_group_size: int | None = None,
+        activation_checkpoint_chunk_size: int | None = None,
     ) -> None:
         super().__init__()
         self.max_num_elements = max_num_elements
@@ -422,9 +424,12 @@ class eSCNMDBackbone(nn.Module, MOLEInterface):
         self.graph_edge_order = graph_edge_order
         self._neighbor_cache = None
 
-        activation_checkpoint_chunk_size = None
-        if activation_checkpointing:
-            # The size of edge blocks to use in activation checkpointing
+        activation_checkpoint_chunk_size = validate_checkpoint_chunk_size(
+            activation_checkpoint_chunk_size
+        )
+        if not activation_checkpointing:
+            activation_checkpoint_chunk_size = None
+        elif activation_checkpoint_chunk_size is None:
             activation_checkpoint_chunk_size = (
                 ESCNMD_DEFAULT_EDGE_ACTIVATION_CHECKPOINT_CHUNK_SIZE
             )
@@ -1163,6 +1168,10 @@ class eSCNMDBackbone(nn.Module, MOLEInterface):
 
         if settings.activation_checkpointing is not None:
             overrides["activation_checkpointing"] = settings.activation_checkpointing
+        if settings.activation_checkpoint_chunk_size is not None:
+            overrides["activation_checkpoint_chunk_size"] = (
+                settings.activation_checkpoint_chunk_size
+            )
         if settings.edge_chunk_size is not None:
             overrides["edge_chunk_size"] = settings.edge_chunk_size
         if settings.external_graph_gen is not None:
