@@ -403,13 +403,18 @@ def external_edge_geometry(pos, edges, cell, cells, counts, *, _wide_images=None
     """Cancel large image translations before rounding to the model dtype."""
     if pos.dtype != cell.dtype:
         dtype = torch.promote_types(pos.dtype, cell.dtype)
+        # Recheck a lower-precision lattice's image threshold after
+        # promotion. An explicit request for wide arithmetic already includes
+        # any such risk (e.g. cancellation of a multiple-cell translation).
+        if dtype != cell.dtype and _wide_images is not True:
+            _wide_images = None
         vectors, shifts = external_edge_geometry(
             pos.to(dtype),
             edges,
             cell.to(dtype),
             cells,
             counts,
-            _wide_images=_wide_images if dtype == cell.dtype else None,
+            _wide_images=_wide_images,
         )
         return vectors, shifts.to(cell)
     if pos.dtype == torch.float32 and cells.numel():
@@ -476,6 +481,53 @@ def _translated_edge_vectors(source, target, shifts):
     return torch.where(use_translated, translated, direct)
 
 
+def _framed_edge_geometry(pos, edges, cell, images, counts, frame):
+    local, atom_images, _ = frame
+    row, col = edges
+    if local is pos or not images.numel():
+        offsets = edge_cell_offsets(cell, images, counts)
+        return (local[row] + offsets) - local[col], offsets
+
+    # A non-adjacent physical image can cancel a large raw displacement, even
+    # below the Cartesian threshold used for ordinary external graph inputs.
+    # The two scalar reductions avoid an extra E x 3 integer temporary.
+    lower, upper = torch.aminmax(images)
+    lower, upper = lower.long(), upper.long()
+    multiple_cells = (lower < -1) | (upper > 1)
+    integer_limit = 2**53
+    needs_integer_frame = (lower <= -integer_limit) | (upper >= integer_limit)
+    wide = multiple_cells | needs_wide_image_math(images, cell)
+    # Read both decisions once, including on asynchronously executing devices.
+    mode = int(torch.where(needs_integer_frame, 2, wide.to(torch.int8)))
+    vectors, offsets = external_edge_geometry(
+        pos, edges, cell, images, counts, _wide_images=bool(mode)
+    )
+    if mode != 2:
+        return vectors, offsets
+
+    # Double cannot encode every physical integer above 2**53. Cancel those
+    # images in integer space first. Other edges/components retain the direct
+    # values, including ordinary bonds sharing the same batch.
+    with torch.no_grad():
+        local_images = images.long() + (atom_images[row] - atom_images[col])
+        local_offsets = edge_cell_offsets(cell.to(local), local_images, counts)
+        local_vectors = (local[row] + local_offsets) - local[col]
+        large_axes = (images <= -integer_limit) | (images >= integer_limit)
+        use_local = edge_cell_offsets((cell != 0).float(), large_axes, counts) != 0
+        selected = torch.where(use_local, local_vectors, vectors).detach()
+
+    # The fixed-topology Cartesian map is linear. Differentiate it *once*
+    # with the physical images, avoiding cancellation between enormous
+    # per-atom image gradients in cell/position mixed Hessian products.
+    pos, cell = pos.to(vectors), cell.to(vectors)
+    zero_pos = pos - pos.detach()
+    zero_cell = cell - cell.detach()
+    differential = (
+        zero_pos[row] - zero_pos[col] + edge_cell_offsets(zero_cell, images, counts)
+    )
+    return selected + differential, offsets
+
+
 def get_pbc_distances(
     pos,
     edge_index,
@@ -488,19 +540,13 @@ def get_pbc_distances(
     _owned_topology: bool = False,
     _frame=None,
 ):
-    row, col = edge_index
-
     if _frame is None:
         distance_vectors, offsets = external_edge_geometry(
             pos, edge_index, cell, cell_offsets, neighbors
         )
     else:
-        local_pos, images, _ = _frame
-        local_cells = cell_offsets.long() + (images[row] - images[col])
-        local_offsets = edge_cell_offsets(cell, local_cells, neighbors)
-        distance_vectors = (local_pos[row] + local_offsets) - local_pos[col]
-        offsets = (
-            edge_cell_offsets(cell, cell_offsets, neighbors) if return_offsets else None
+        distance_vectors, offsets = _framed_edge_geometry(
+            pos, edge_index, cell, cell_offsets, neighbors, _frame
         )
         if not _owned_topology:
             cell_offsets = public_image_offsets(cell_offsets, cell.dtype)

@@ -29,6 +29,231 @@ from fairchem.core.models.uma.outputs import compute_forces_and_stress
 from tests.core.graph.test_radius_graph_memory import _LargestTensor
 
 
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+@pytest.mark.parametrize("device", ["cpu", "xpu"])
+def test_mixed_zero_and_large_physical_images_keep_exact_bonds(dtype, device):
+    from fairchem.core.graph.compute import get_pbc_distances
+    from fairchem.core.graph.radius_graph_pbc import periodic_search_frame
+
+    if device == "xpu" and not torch.xpu.is_available():
+        pytest.skip("requires an Intel XPU")
+    tensor_device = torch.device(device)
+    # The first zero-image bond crosses the *search* origin. Its endpoints
+    # need different local translations, although its physical image is zero.
+    # The second system instead needs an integer image too large for FP32.
+    pos = torch.tensor(
+        [
+            [-0.1234567890123, 1, 0],
+            [0.55, 2, 0],
+            [9998.875, 0, 0],
+            [0.25, 0, 0],
+            [100000000.0, 0, 0],
+        ],
+        dtype=dtype,
+        device=tensor_device,
+        requires_grad=True,
+    )
+    cell = torch.diag_embed(pos.new_tensor([[10000, 6, 6], [3, 6, 6]])).requires_grad_()
+    edges = torch.tensor([[0, 2, 0, 4], [1, 1, 0, 3]], device=tensor_device)
+    shifts = torch.tensor(
+        [[0, 0, 0], [-1, 0, 0], [0, 0, 0], [-33333333, 0, 0]], device=tensor_device
+    )
+    counts = torch.tensor([3, 1], device=tensor_device)
+    data = SimpleNamespace(
+        pos=pos,
+        cell=cell,
+        natoms=torch.tensor([3, 2], device=tensor_device),
+        batch=torch.tensor([0, 0, 0, 1, 1], device=tensor_device),
+    )
+    frame = periodic_search_frame(
+        data, torch.tensor([[True, False, False]] * 2, device=tensor_device)
+    )
+    out = get_pbc_distances(pos, edges, cell, shifts, counts, True, True, _frame=frame)
+    # The self-edge has zero length and must still be filtered in this batch.
+    keep = torch.tensor([0, 1, 3], device=tensor_device)
+    torch.testing.assert_close(out["edge_index"], edges[:, keep])
+    torch.testing.assert_close(
+        out["neighbors"], torch.tensor([2, 1], device=tensor_device)
+    )
+    torch.testing.assert_close(out["distance_vec"][0], pos[0] - pos[1], atol=0, rtol=0)
+    systems = torch.tensor([0, 0, 1], device=tensor_device)
+    ref_shifts = (shifts[keep, None, :].double() @ cell.double()[systems]).squeeze(1)
+    ref = (pos.double()[edges[0, keep]] - pos.double()[edges[1, keep]] + ref_shifts).to(
+        dtype
+    )
+    torch.testing.assert_close(out["offsets"], ref_shifts.to(dtype))
+    torch.testing.assert_close(out["distance_vec"], ref, atol=2e-6, rtol=1e-6)
+    torch.testing.assert_close(out["distances"], ref.norm(dim=-1), atol=2e-6, rtol=1e-6)
+
+    # Compare both Jacobians and mixed position/cell Hessian-vector products.
+    def derivatives(vectors):
+        energy = vectors.square().sum()
+        grads = torch.autograd.grad(energy, (pos, cell), create_graph=True)
+        cell_tangent = torch.ones_like(cell)
+        cell_tangent[1] *= 1e-8
+        tangents = (
+            torch.arange(pos.numel(), device=tensor_device).to(pos).reshape_as(pos),
+            cell_tangent,
+        )
+        hessian = torch.autograd.grad(grads, (pos, cell), tangents)
+        return (*grads, *hessian)
+
+    for actual, expected in zip(derivatives(out["distance_vec"]), derivatives(ref)):
+        torch.testing.assert_close(actual, expected, atol=3e-5, rtol=2e-6)
+
+
+@pytest.mark.parametrize("device", ["cpu", "xpu"])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+def test_crossing_image_vectors_and_cell_hvp_in_mixed_extreme_batch(device, dtype):
+    from fairchem.core.graph.compute import get_pbc_distances
+    from fairchem.core.graph.radius_graph_pbc import periodic_search_frame
+
+    if device == "xpu" and not torch.xpu.is_available():
+        pytest.skip("requires an Intel XPU")
+    # Four distinct failure modes must coexist without forcing a less
+    # accurate representation on the other systems in the same batch.
+    pos = torch.tensor(
+        [
+            [2**53, 0, 0],
+            [-0.25, 0, 0],
+            [0.1, -500.000244140625, 0],
+            [2.9, -500.00042724609375, 0],
+            [1e8, 0.01, 0.45],
+            [1e8, 0.08, 0.3],
+            [15394.75, 0, 0],
+            [0.023, 0, 0],
+        ],
+        dtype=dtype,
+        device=device,
+        requires_grad=True,
+    )
+    cell = torch.tensor(
+        [
+            [[1, 0, 0], [0, 4, 0], [0, 0, 5]],
+            [[3, 0, 0], [0, 11000, 0], [0, 0, 11000]],
+            [[1.003, 0, 0], [0.079, 2.11, 0], [0.05, 0.08, 4]],
+            [[3.1415927, 0, 0], [0, 6, 0], [0, 0, 6]],
+        ],
+        dtype=dtype,
+        device=device,
+        requires_grad=True,
+    )
+    systems = torch.arange(4, device=device)
+    edges = torch.stack((2 * systems, 2 * systems + 1))
+    images = torch.tensor(
+        [[-(2**53 + 1), 0, 0], [1, 0, 0], [1, 0, 0], [-4900, 0, 0]],
+        dtype=torch.long,
+        device=device,
+    )
+    data = SimpleNamespace(
+        pos=pos,
+        cell=cell,
+        natoms=torch.full_like(systems, 2),
+        batch=systems.repeat_interleave(2),
+    )
+    frame = periodic_search_frame(
+        data, torch.ones(4, 3, dtype=torch.bool, device=device)
+    )
+    out = get_pbc_distances(
+        pos,
+        edges,
+        cell,
+        images,
+        torch.ones_like(systems),
+        return_distance_vec=True,
+        _owned_topology=True,
+        _frame=frame,
+    )
+    vector = out["distance_vec"]
+    torch.testing.assert_close(images, out["cell_offsets"])
+
+    # Build the expected value in double from the rounded input tensors; the
+    # first translation needs its known integer decomposition even in double.
+    a, b = pos.detach().cpu().double().reshape(4, 2, 3).unbind(1)
+    lattice = cell.detach().cpu().double()
+    shift = images.cpu().double()
+    reference = a - b + (shift[:, None, :] @ lattice).squeeze(1)
+    reference[0] = torch.tensor([-0.75, 0, 0], dtype=torch.float64)
+    reference = reference.to(pos)
+    tol = 3e-7 if dtype == torch.float32 else 3e-11
+    torch.testing.assert_close(vector, reference, atol=tol, rtol=tol)
+
+    # For q=|v|² and E=q/2+q²/4, the force and cell derivative are the
+    # pullback of (1+q)v. Apply its analytic derivative to the joint tangent.
+    directions_pos = (torch.arange(pos.numel(), device=device).reshape_as(pos) % 7).to(
+        pos
+    ) / 8
+    directions_cell = torch.full_like(cell, 0.125)
+    directions_cell[0] *= 2**-53
+    directions_cell[3] *= 2**-12
+
+    def pullback(values):
+        pos_grad = torch.stack((values, -values), dim=1).reshape_as(pos)
+        cell_grad = images.to(values)[:, :, None] * values[:, None, :]
+        return pos_grad, cell_grad
+
+    q_ref = reference.square().sum(-1, keepdim=True)
+    expected_first = pullback((1 + q_ref) * reference)
+    direction = (
+        directions_pos[edges[0]]
+        - directions_pos[edges[1]]
+        + (images.to(pos)[:, None, :] @ directions_cell).squeeze(1)
+    )
+    expected_second = pullback(
+        (1 + q_ref) * direction
+        + 2 * reference * (reference * direction).sum(-1, keepdim=True)
+    )
+    q = vector.square().sum(-1)
+    first = torch.autograd.grad(
+        (q / 2 + q.square() / 4).sum(), (pos, cell), create_graph=True
+    )
+    second = torch.autograd.grad(first, (pos, cell), (directions_pos, directions_cell))
+    for actual, expected in zip((*first, *second), (*expected_first, *expected_second)):
+        tolerance = 5e-6 if dtype == torch.float32 else 3e-11
+        torch.testing.assert_close(actual, expected, atol=tolerance, rtol=tolerance)
+
+
+@pytest.mark.parametrize("device", ["cpu", "xpu"])
+def test_multicell_image_precision_survives_half_cell_promotion(device):
+    from fairchem.core.graph.compute import get_pbc_distances
+    from fairchem.core.graph.radius_graph_pbc import periodic_search_frame
+
+    if device == "xpu" and not torch.xpu.is_available():
+        pytest.skip("requires an Intel XPU")
+    pos = torch.tensor(
+        [[9996.25, 0, 0], [0.023, 0, 0]], device=device, requires_grad=True
+    )
+    cell = torch.diag_embed(
+        torch.tensor([[0.99951171875, 4, 5]], dtype=torch.float16, device=device)
+    ).requires_grad_()
+    images = torch.tensor([[-10001, 0, 0]], device=device)
+    edges = torch.tensor([[0], [1]], device=device)
+    counts = torch.tensor([1], device=device)
+    data = SimpleNamespace(pos=pos, cell=cell, natoms=counts * 2)
+    frame = periodic_search_frame(
+        data, torch.ones(1, 3, dtype=torch.bool, device=device)
+    )
+    out = get_pbc_distances(pos, edges, cell, images, counts, True, True, _frame=frame)
+    # The lattice and integer image are individually exact in FP32, but their
+    # product needs one more bit before cancelling the unwrapped coordinate.
+    reference_shift = images.double() @ cell[0].double()
+    reference = (pos[:1].double() - pos[1:].double() + reference_shift).to(pos)
+    torch.testing.assert_close(out["distance_vec"], reference, rtol=0, atol=0)
+    torch.testing.assert_close(out["offsets"], reference_shift.to(cell), rtol=0, atol=0)
+
+    def derivatives(vector):
+        grad = torch.autograd.grad(
+            vector.square().sum(), (pos, cell), create_graph=True
+        )
+        tangent = (torch.ones_like(pos), torch.full_like(cell, 2**-13))
+        return *grad, *torch.autograd.grad(grad, (pos, cell), tangent)
+
+    for actual, expected in zip(
+        derivatives(out["distance_vec"]), derivatives(reference)
+    ):
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
 @pytest.mark.parametrize("cached", [False, True])
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
 def test_large_unwrapped_image_preserves_distance_and_derivatives(cached, dtype):

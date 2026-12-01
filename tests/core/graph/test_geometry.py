@@ -270,3 +270,59 @@ def test_large_fp32_periodic_displacements_match_wide_input(rotated):
         ref_grads = torch.autograd.grad(ref.square().sum(), (pos, basis))
         for actual, expected in zip(got_grads, ref_grads, strict=True):
             torch.testing.assert_close(actual, expected)
+
+
+def test_wide_image_device_uses_the_specific_xpu_capability(monkeypatch):
+    from types import SimpleNamespace
+
+    from fairchem.core.graph.geometry import wide_image_device
+
+    def properties(index):
+        if index == 3:
+            raise RuntimeError("device properties unavailable")
+        if index == 2:
+            return SimpleNamespace()
+        return SimpleNamespace(has_fp64=index == 1)
+
+    monkeypatch.setattr(torch.xpu, "get_device_properties", properties)
+    cpu = torch.device("cpu")
+    assert wide_image_device(torch.device("xpu:0")) == cpu
+    assert wide_image_device(torch.device("xpu:1")) == torch.device("xpu:1")
+    assert wide_image_device(torch.device("xpu:2")) == cpu
+    assert wide_image_device(torch.device("xpu:3")) == cpu
+    assert wide_image_device(cpu) == cpu
+    assert wide_image_device(torch.device("cuda:2")) == torch.device("cuda:2")
+    assert wide_image_device(torch.device("mps")) == cpu
+    monkeypatch.setattr(torch.xpu, "current_device", lambda: 1)
+    assert wide_image_device(torch.device("xpu")) == torch.device("xpu:1")
+
+    # Compile one caller for different ordinals with opposite capabilities.
+    # The result must remain specific to the device even on a CPU-only host.
+    def dispatch(value, index):
+        target = wide_image_device(torch.device("xpu", index))
+        return value + (2 if target.type == "xpu" else 1)
+
+    compiled = torch.compile(dispatch, backend="eager", fullgraph=True, dynamic=False)
+    for index, expected in ((0, 1), (1, 2), (0, 1)):
+        assert compiled(torch.tensor(0), index).item() == expected
+    monkeypatch.delattr(torch.xpu, "get_device_properties")
+    assert wide_image_device(torch.device("xpu:1")) == cpu
+
+
+@pytest.mark.skipif(not torch.xpu.is_available(), reason="requires an Intel XPU")
+def test_native_xpu_wide_image_device_and_compiled_precision():
+    from fairchem.core.graph.geometry import wide_image_device
+
+    device = torch.device("xpu", torch.xpu.current_device())
+    if not getattr(torch.xpu.get_device_properties(device), "has_fp64", False):
+        pytest.skip("requires native FP64")
+    assert wide_image_device(device) == device
+
+    def residual(value):
+        return (value.to(wide_image_device(value.device), torch.float64) - 1).to(
+            value.device
+        )
+
+    value = torch.tensor(1 + 2.0**-40, device=device, dtype=torch.float64)
+    compiled = torch.compile(residual, backend="eager", fullgraph=True)
+    assert compiled(value).item() == 2.0**-40

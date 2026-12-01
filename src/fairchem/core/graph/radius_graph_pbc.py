@@ -289,9 +289,26 @@ def periodic_search_frame(data, flags, *, search_cell=None):
         # origin retains a representable residual that would otherwise vanish.
         images = torch.where(long_axis, frac.round(), lower + (frac - lower == 1))
         fractional_images = torch.where(flags_per_atom, images, 0)
-    if pos.dtype == torch.float32 and bool(
-        needs_wide_image_math(fractional_images, cell)
-    ):
+    pos = data.pos.to(torch.promote_types(data.pos.dtype, cell.dtype))
+    if pos.dtype in (torch.float32, torch.float64):
+        wide = (
+            needs_wide_image_math(fractional_images, cell)
+            if pos.dtype == torch.float32
+            else (fractional_images.abs() >= 2**62).any()
+        )
+        # Reuse the precision check's host read to recognize an unchanged
+        # frame. In-cell structures can use the original coordinates directly.
+        frame_kind = torch.where(wide, 2, fractional_images.any().to(torch.int8))
+        kind = int(frame_kind)
+        if kind == 0 and not (torch.is_grad_enabled() and cell.requires_grad):
+            return pos, fractional_images.long(), reciprocal
+        if kind == 2 and pos.dtype == torch.float64:
+            raise ValueError(
+                "Periodic image difference exceeds supported integer range"
+            )
+    else:
+        kind = 1
+    if kind == 2:
         # FP32 cannot reliably subtract large integer multiples of a nonbinary
         # lattice vector. Reduce only such unwrapped inputs in double. Xe devices
         # without FP64 can still run the model in FP32 after a CPU reduction.
@@ -304,10 +321,7 @@ def periodic_search_frame(data, flags, *, search_cell=None):
         )
         local, exact_images, _ = periodic_search_frame(wide, flags.to(device))
         return local.to(pos), exact_images.to(pos.device), reciprocal
-    if pos.dtype == torch.float64 and bool((fractional_images.abs() >= 2**62).any()):
-        raise ValueError("Periodic image difference exceeds supported integer range")
     images = fractional_images.long()
-    pos = data.pos.to(torch.promote_types(data.pos.dtype, cell.dtype))
     if len(cell) == 1:
         pos = pos - images.to(pos) @ cell[0].to(pos)
     else:
