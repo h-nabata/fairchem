@@ -1,11 +1,10 @@
 # Experimental Intel XPU inference
 
 This branch adds single-device UMA inference through PyTorch's native `xpu`
-backend. It includes strict FP32 and an opt-in FP64 preset. It has **not yet been
-validated on an Intel Arc Pro B70**: CPU regression tests and simulated device
-dispatch cannot establish real XPU kernel correctness or performance.
-
-See the [November 2026 follow-up audit](intel_xpu_reaudit_20261122.md) for CPU regression results and isolated before/after measurements.
+backend, with strict FP32 and an opt-in FP64 preset. The [XPU audit](intel_xpu_reaudit_20261122.md)
+reports isolated CPU and hardware measurements with their test conditions.
+For the optional compiled FP32 Wigner operations and gradient paths, see the
+[Series A guide](intel_xpu_series_a.md#compiled-fp32-wigner-operations-on-intel-xpu).
 
 ## Environment
 

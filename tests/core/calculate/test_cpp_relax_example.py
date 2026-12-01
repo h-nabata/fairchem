@@ -162,3 +162,19 @@ def test_linear_acetylene_metric(tmp_path):
     assert result["converged"]
     assert result["metric"]["nnz"] > 0
     assert np.isfinite(result["final_fmax_eV_A"])
+
+
+def test_stock_optimizer_accepts_neutral_mixed_elements(tmp_path):
+    atoms = molecule("H2O")
+    target = atoms.positions.copy()
+    atoms.positions[1, 0] += 0.05
+    validate(atoms, 0.01, 100, "lbfgs")
+    _, result = relax(
+        atoms, HarmonicCalculator(target), "cpu", tmp_path, "lbfgs", 0.01, 100
+    )
+    assert result["converged"]
+    with pytest.raises(ValueError, match="hydrocarbon"):
+        validate(atoms, 0.01, 100, "ase-ff")
+    atoms.info["charge"] = -1
+    with pytest.raises(ValueError, match="charge"):
+        validate(atoms, 0.01, 100, "lbfgs")

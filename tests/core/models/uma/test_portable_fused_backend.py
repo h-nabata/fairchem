@@ -270,7 +270,8 @@ def test_raw_kernel_index_validation_invalidates_changed_topology():
 
 
 @pytest.mark.parametrize("periodic", [False, True])
-def test_portable_backend_full_uma_energy_force_stress(periodic):
+@pytest.mark.parametrize("edge_chunk_size", [1, 32])
+def test_portable_backend_full_uma_energy_force_stress(periodic, edge_chunk_size):
     torch.manual_seed(27)
     atoms = bulk("Cu", "fcc", a=3.7, cubic=True) if periodic else molecule("H2O")
     atoms.center(vacuum=4)
@@ -310,9 +311,12 @@ def test_portable_backend_full_uma_energy_force_stress(periodic):
         if hasattr(module, "backend"):
             module.backend = get_execution_backend(settings.execution_mode)
     model.parent_kwargs["execution_mode"] = settings.execution_mode
+    model.edge_chunk_size = edge_chunk_size
+    model.parent_kwargs["edge_chunk_size"] = edge_chunk_size
     candidate = model.prepare_for_inference(
         AtomicData.from_ase(atoms, task_name="omat"), settings
     )
+    assert candidate.edge_chunk_size == edge_chunk_size
     assert isinstance(candidate.backend, UMASFastPortableBackend)
     assert all(
         isinstance(module.backend, UMASFastPortableBackend)
@@ -668,3 +672,159 @@ def test_chunked_adjoint_accumulates_into_one_owned_node_tensor():
 
     batched = [torch.stack((g, -g)) for g in incoming]
     torch.testing.assert_close(torch.vmap(derivative)(*batched), torch.stack((dx, -dx)))
+
+
+@pytest.mark.skipif(not torch.xpu.is_available(), reason="Requires a real Intel XPU")
+@pytest.mark.parametrize("channels", [7, 64])
+def test_compiled_xpu_consumer_and_force_adjoint(channels, monkeypatch):
+    from fairchem.core.models.uma.nn import xpu_compiled_consumer  # noqa: F401
+
+    monkeypatch.setenv("FAIRCHEM_XPU_COMPILED_WIGNER", "1")
+    nodes = 6
+    target = torch.tensor([5, 1, 3, 2, 3, 3, 1, 0, 5], device="xpu")
+    generator = torch.Generator(device="xpu").manual_seed(905)
+
+    def random(*shape):
+        return torch.randn(shape, device="xpu", generator=generator, requires_grad=True)
+
+    values = [
+        random(target.numel(), width)
+        for width in (3 * channels, 4 * channels, 2 * channels, 35)
+    ]
+    residual = random(nodes, 9, channels)
+    expected = consumer_reference(*values, target, nodes, channels, residual)
+    result = torch.compile(consumer, dynamic=True)(
+        *values, target, nodes, channels, residual
+    )
+    vector = torch.randn_like(expected)
+    grads = torch.autograd.grad(result, [*values, residual], vector)
+    refs = torch.autograd.grad(expected, [*values, residual], vector)
+    for actual, ref in zip((result, *grads), (expected, *refs)):
+        torch.testing.assert_close(actual, ref, atol=2e-5, rtol=2e-5)
+
+
+@pytest.mark.skipif(not torch.xpu.is_available(), reason="Requires a real Intel XPU")
+@pytest.mark.parametrize("channels", [7, 128])
+def test_compiled_xpu_producer_and_force_adjoint(channels, monkeypatch):
+    from fairchem.core.models.uma.nn import xpu_compiled_producer  # noqa: F401
+
+    monkeypatch.setenv("FAIRCHEM_XPU_COMPILED_WIGNER", "1")
+    nodes = 7
+    index = torch.tensor([[1, 3, 2, 0, 0], [2, 3, 4, 5, 1]], device="xpu")
+    edges = index.shape[1]
+    generator = torch.Generator(device="xpu").manual_seed(609)
+
+    def random(*shape):
+        return torch.randn(shape, device="xpu", generator=generator, requires_grad=True)
+
+    x, w, radial = (
+        random(nodes, 9, channels),
+        random(edges, 35),
+        random(edges, 12 * channels),
+    )
+    expected = producer_reference(x, index, w, radial, channels)
+    result = torch.compile(producer, dynamic=True)(x, index, w, radial, channels)
+    vector = tuple(torch.randn_like(a) for a in expected)
+    grads = torch.autograd.grad(result, (x, w, radial), vector)
+    refs = torch.autograd.grad(expected, (x, w, radial), vector)
+    for actual, ref in zip((*result, *grads), (*expected, *refs)):
+        torch.testing.assert_close(actual, ref, atol=8e-5, rtol=3e-5)
+
+
+def test_wigner_index_range_uses_live_values():
+    from fairchem.core.models.uma.nn.portable_wigner import _check_kernel_indices
+
+    # A separate Tensor can share the same storage and own a version counter.
+    base = torch.tensor([0, 1])
+    alias = torch.empty(0, dtype=base.dtype).set_(base.untyped_storage(), 0, (2,), (1,))
+    _check_kernel_indices(base, 2)
+    alias.fill_(2)
+    with pytest.raises(ValueError, match="outside"):
+        _check_kernel_indices(base, 2)
+    _check_kernel_indices(base[:0], 0)
+
+
+@pytest.mark.skipif(not torch.xpu.is_available(), reason="Requires a real Intel XPU")
+def test_compiled_wigner_transforms_and_lazy_negative_views(monkeypatch):
+    monkeypatch.setenv("FAIRCHEM_XPU_COMPILED_WIGNER", "1")
+    dev = "xpu:0"
+    index = torch.tensor([[0, 1, 2, 3], [1, 2, 0, 2]], device=dev)
+    target = index[1]
+    generator = torch.Generator(device=dev).manual_seed(65)
+
+    def sample(*shape):
+        return (
+            0.25 * torch.randn(shape, device=dev, generator=generator)
+        ).requires_grad_()
+
+    values = (sample(4, 9, 3), sample(4, 35), sample(4, 36), sample(4, 35))
+    tangents = tuple(torch.randn_like(x) for x in values)
+
+    def evaluate(produce, consume, x, w, radial, inverse):
+        # Exercise noncontiguous logical sign metadata at the raw pointer boundary.
+        buffers = produce(torch._neg_view(x), index, w, radial, 3)
+        return consume(*buffers, inverse, target, 4, 6).sin().sum()
+
+    def optimized(*values):
+        return evaluate(producer, consumer, *values)
+
+    def reference(*values):
+        return evaluate(producer_reference, consumer_reference, *values)
+
+    def hvp(function):
+        grads = torch.autograd.grad(function(*values), values, create_graph=True)
+        return torch.autograd.grad(grads, values, tangents)
+
+    actual = (*torch.func.jvp(optimized, values, tangents), *hvp(optimized))
+    expected = (*torch.func.jvp(reference, values, tangents), *hvp(reference))
+    for a, b in zip(actual, expected):
+        torch.testing.assert_close(a, b, atol=5e-5, rtol=5e-5)
+
+
+@pytest.mark.skipif(torch.xpu.device_count() < 2, reason="Requires two Intel XPUs")
+def test_compiled_wigner_explicit_second_device_restores_current(monkeypatch):
+    monkeypatch.setenv("FAIRCHEM_XPU_COMPILED_WIGNER", "1")
+    with torch.xpu.device(0):
+        x = torch.ones(3, 9, 2, device="xpu:1", requires_grad=True)
+        index = torch.tensor([[0, 2], [1, 0]], device=x.device)
+        w = torch.ones(2, 35, device=x.device)
+        r = torch.ones(2, 24, device=x.device)
+        buffers = producer(x, index, w, r, 2)
+        actual = consumer(*buffers, w, index[1], 3, 4)
+        expect = consumer_reference(
+            *producer_reference(x, index, w, r, 2), w, index[1], 3, 4
+        )
+        torch.testing.assert_close(actual, expect)
+        torch.testing.assert_close(
+            torch.autograd.grad(actual.sum(), x)[0],
+            torch.autograd.grad(expect.sum(), x)[0],
+        )
+        assert torch.xpu.current_device() == 0
+
+
+@pytest.mark.skipif(not torch.xpu.is_available(), reason="Requires a real Intel XPU")
+def test_compiled_wigner_empty_edges_and_range_errors(monkeypatch):
+    monkeypatch.setenv("FAIRCHEM_XPU_COMPILED_WIGNER", "1")
+    x = torch.ones(2, 9, 2, device="xpu", requires_grad=True)
+    idx = torch.empty((2, 0), device=x.device, dtype=torch.long)
+    w = x.new_empty((0, 35), requires_grad=True)
+    r = x.new_empty((0, 24), requires_grad=True)
+    empty = consumer(*producer(x, idx, w, r, 2), w, idx[1], 2, 4)
+    assert empty.shape == (2, 9, 4)
+    assert torch.count_nonzero(empty) == 0
+    gradients = torch.autograd.grad(empty.sum(), (x, w, r))
+    assert all(torch.count_nonzero(t) == 0 for t in gradients)
+    bad = torch.tensor([[0], [2]], device=x.device)
+    one_w = x.new_ones((1, 35))
+    with pytest.raises(ValueError, match="outside"):
+        producer(x, bad, one_w, x.new_ones((1, 24)), 2)
+    with pytest.raises(ValueError, match="outside"):
+        consumer(
+            x.new_ones((1, 6)),
+            x.new_ones((1, 8)),
+            x.new_ones((1, 4)),
+            one_w,
+            bad[1],
+            2,
+            2,
+        )

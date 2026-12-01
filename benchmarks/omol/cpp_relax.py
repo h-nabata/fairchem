@@ -1,10 +1,11 @@
-"""Time a neutral singlet hydrocarbon relaxation with UMA and ASE LBFGS."""
+"""Time a neutral singlet molecular relaxation with UMA and ASE LBFGS."""
 
 from __future__ import annotations
 
 import argparse
 import hashlib
 import json
+import os
 from dataclasses import replace
 from importlib.metadata import version
 from itertools import combinations
@@ -172,15 +173,21 @@ class TimedCalculator(FAIRChemCalculator):
         self.call_seconds.append(perf_counter() - started)
 
 
-def validate(atoms, fmax, steps):
+def validate(atoms, fmax, steps, optimizer="ase-ff"):
     if not np.isfinite(fmax) or fmax <= 0 or steps < 1:
         raise ValueError("fmax must be finite and positive and steps at least one")
     if len(atoms) == 0 or not np.isfinite(atoms.positions).all():
         raise ValueError("Expected a finite, nonempty structure")
     if atoms.pbc.any() or atoms.constraints:
         raise ValueError("Expected an unconstrained, nonperiodic molecule")
-    if not set(atoms.numbers).issubset({1, 6}) or 6 not in atoms.numbers:
-        raise ValueError("Expected a hydrocarbon with only C and H atoms")
+    if (atoms.numbers < 1).any():
+        raise ValueError("Expected atoms with positive atomic numbers")
+    if optimizer == "ase-ff" and (
+        not set(atoms.numbers).issubset({1, 6}) or 6 not in atoms.numbers
+    ):
+        raise ValueError(
+            "The ase-ff metric requires a hydrocarbon with only C and H atoms"
+        )
     for key, expected in (
         ("charge", 0),
         ("spin", 1),
@@ -284,6 +291,17 @@ def main(argv=None):
     )
     parser.add_argument("--steps", type=int, default=10000)
     parser.add_argument(
+        "--execution-mode",
+        choices=("general", "umas_fast_pytorch", "umas_fast_portable"),
+        default="umas_fast_pytorch",
+        help="FAIRChem numerical backend",
+    )
+    parser.add_argument(
+        "--edge-chunk-size",
+        type=int,
+        help="Pad to a multiple of this edge count during inference",
+    )
+    parser.add_argument(
         "--compile", action=argparse.BooleanOptionalAction, default=True
     )
     parser.add_argument(
@@ -295,11 +313,13 @@ def main(argv=None):
         device = benchmark_device(args.device)
     except (ValueError, RuntimeError) as exc:
         parser.error(str(exc))
+    if args.edge_chunk_size is not None and args.edge_chunk_size < 1:
+        parser.error("--edge-chunk-size must be positive")
     structures = read(args.xyz, index=":", format="extxyz")
     if len(structures) != 1:
         parser.error("expected one XYZ frame")
     atoms = structures[0]
-    validate(atoms, args.fmax, args.steps)
+    validate(atoms, args.fmax, args.steps, args.optimizer)
     atoms.info.update(charge=0, spin=1)
     if not args.model.is_file():
         parser.error("model must name an existing checkpoint file")
@@ -317,6 +337,10 @@ def main(argv=None):
             "device": device,
             "torch_threads": torch.get_num_threads(),
             "requested_compile": args.compile,
+            "execution_mode": args.execution_mode,
+            "edge_chunk_size": args.edge_chunk_size,
+            "compiled_wigner_requested": os.environ.get("FAIRCHEM_XPU_COMPILED_WIGNER")
+            == "1",
             "max_steps": args.steps,
             "versions": {
                 lib: version(lib)
@@ -326,7 +350,8 @@ def main(argv=None):
         settings = replace(
             inference_settings_high_precision(),
             compile=args.compile,
-            execution_mode="umas_fast_pytorch",
+            execution_mode=args.execution_mode,
+            edge_chunk_size=args.edge_chunk_size,
         )
         t0 = perf_counter()
         predictor = load_predict_unit(

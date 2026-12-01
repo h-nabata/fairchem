@@ -7,6 +7,7 @@ LICENSE file in the root directory of this source tree.
 
 from __future__ import annotations
 
+import os
 from dataclasses import replace
 from enum import Enum
 from typing import TYPE_CHECKING
@@ -385,6 +386,12 @@ class UMASFastPortableBackend(UMASFastPytorchBackend):
             GaussianSmearing,
             PolynomialEnvelope,
         )
+
+        if os.environ.get("FAIRCHEM_XPU_COMPILED_WIGNER", "0") == "1" and any(
+            p.device.type == "xpu" for p in model.parameters()
+        ):
+            # Register fake and autograd operators before Dynamo traces the model.
+            from fairchem.core.models.uma.nn import xpu_compiled_producer  # noqa: F401
 
         UMASFastPytorchBackend.prepare_model_for_inference(model)
         if (
