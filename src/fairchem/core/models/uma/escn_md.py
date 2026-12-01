@@ -802,7 +802,7 @@ class eSCNMDBackbone(nn.Module, MOLEInterface):
                 # Random edge frames attach to edges in traversal order.
                 # Preserve seeded upstream training on bounded, ordinary cells.
                 preserve_cell_order=(
-                    self.training
+                    getattr(self, "training", False)
                     and torch.are_deterministic_algorithms_enabled()
                     and getattr(self, "graph_edge_order", "original") == "original"
                     and getattr(self, "graph_search_method", "cell") == "cell"
