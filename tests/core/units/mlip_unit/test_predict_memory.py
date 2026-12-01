@@ -207,7 +207,9 @@ def test_transfer_preserves_nested_aliases_metadata_and_second_derivatives():
 
 def test_transfer_to_fake_xpu_keeps_caller_on_cpu():
     data = _data()
-    with FakeTensorMode(allow_non_fake_inputs=True):
+    with FakeTensorMode() as mode:
+        # Real operands can trigger a physical transfer during constant propagation.
+        data.apply(mode.from_tensor)
         copied = _copy_data_to_device(data, "xpu:1", torch.float32)
     for _, value in copied:
         if torch.is_tensor(value):
@@ -272,6 +274,48 @@ def test_collation_keeps_interleaved_multidataset_atom_order():
     grad_a, grad_b = torch.autograd.grad(actual.sum(), (a, b))
     torch.testing.assert_close(grad_a[:, 0], torch.tensor([0.0, 1.0, 0.0, 1.0, 0.0]))
     torch.testing.assert_close(grad_b[:, 0], torch.tensor([1.0, 0.0, 1.0, 0.0, 1.0]))
+
+
+@pytest.mark.parametrize("device", ["cpu", "xpu"])
+def test_collation_routes_learned_and_derived_outputs_in_mixed_batch(device):
+    if device == "xpu" and not torch.xpu.is_available():
+        pytest.skip("Requires a real Intel XPU")
+    data = SimpleNamespace(dataset=["a", "b"], batch=torch.tensor([1, 0, 1]))
+    unit = SimpleNamespace(
+        dataset_to_tasks={
+            "a": [_task("a_energy", "system", "energy")],
+            "b": [
+                _task("b_energy", "system", "energy"),
+                _task("direct", "atom", "forces"),
+            ],
+        }
+    )
+    rows = torch.arange(3, device=device)
+    outputs = {
+        "a_forces": rows,
+        "a_embeddings": rows + 20,
+        "b_embeddings": rows + 30,
+        "direct": rows + 10,
+        "b_forces": rows + 100,
+        "a_stress": torch.tensor([2, 3]),
+        "b_stress": torch.tensor([4, 5]),
+    }
+    predict = collate_predictions(lambda *args, **kwargs: outputs)
+    actual = predict(
+        unit, data, requested_properties=("forces", "stress", "embeddings")
+    )
+    torch.testing.assert_close(
+        actual["forces"], torch.tensor([1, 10, 12], device=device)
+    )
+    torch.testing.assert_close(
+        actual["embeddings"], torch.tensor([21, 30, 32], device=device)
+    )
+    torch.testing.assert_close(actual["stress"], torch.tensor([2, 5]))
+
+    # The declared force head still owns this property when it omits a value.
+    del outputs["direct"]
+    with pytest.raises(ValueError, match="unavailable for system 1"):
+        predict(unit, data, requested_properties=("forces",))
 
 
 def test_collation_does_not_retain_unselected_system_storage():
