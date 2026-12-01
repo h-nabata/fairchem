@@ -81,3 +81,22 @@ Currently, PET requires the corrected nvalchemi neighbor capacity
 `ceil(max(128, cutoff**3))`, without a factor of `len(system)`. MACE-POLAR-1-M
 requires the nonperiodic reciprocal-grid fix that skips construction of an
 unused k-grid when all periodic-boundary flags are false.
+
+## Hydrocarbon structure relaxation with ASE
+
+`cpp_relax.py` compares stock ASE LBFGS with a geometry-dependent initial inverse Hessian on a neutral singlet, unconstrained, nonperiodic hydrocarbon. Supply a single XYZ frame and a local UMA checkpoint with the OMol task, such as UMA-S-1.2.1. Obtain the checkpoint from its publisher under its applicable license. The example reads the supplied file directly. If the XYZ metadata specifies charge or spin multiplicity, it must agree with the neutral singlet settings.
+
+With this fork installed, the two commands below use identical FP32 `umas_fast_pytorch` inference settings. Run each in a new output directory. Use `--device cpu` for a CPU reference and `--no-compile` for eager evaluation. On an NVIDIA host with a CUDA-enabled PyTorch build, repeat each command with `--device cuda:0` and a fresh output directory to measure the same optimizer on the RTX 5070 Ti. Bare `cuda` and `xpu` select visible device zero. Local hardware validation covers CPU and Intel Arc Pro B70. CUDA device selection and synchronization have unit-test coverage with mocked devices; RTX 5070 Ti timings require a run on that card. The bonded metric requires ASE 3.29.x for its LBFGS `state.H0` interface and uses SciPy sparse factorization. The example was tested with ASE 3.29.0.
+
+```bash
+python benchmarks/omol/cpp_relax.py --xyz input.xyz --model uma-s-1p2p1.pt \
+  --device xpu:0 --optimizer lbfgs --fmax 0.03 --compile --output runs/cpp-lbfgs
+python benchmarks/omol/cpp_relax.py --xyz input.xyz --model uma-s-1p2p1.pt \
+  --device xpu:0 --optimizer ase-ff --fmax 0.03 --compile --output runs/cpp-ff
+```
+
+Both runs use the same energy and forces from UMA. The optional metric infers bonds from distances within 0.8 to 1.2 times the sum of covalent radii, assigns one C–H bond per hydrogen at most, and constructs angles and torsions from the resulting connectivity. Collinear triples have undefined angular derivatives, so their angle and torsion terms are omitted from the metric. ASE builds a reduced bonded Hessian with stretch, bend, torsion and diagonal constants of 40 eV/Å², 4 eV/rad², 0.4 eV/rad² and 0.4 eV/Å², respectively. The first optimization step factors this matrix once. Subsequent steps reuse its inverse as the initial metric for the usual LBFGS history update. The optimization path and local minimum can change. For a scientific comparison check final energy, forces and geometry in addition to elapsed time.
+
+The script warms one copy of the initial structure, resets ASE's result cache, then times a fresh copy starting with a joint force and energy prediction. The default convergence criterion is a maximum atomic force below 0.03 eV/Å, with a cap of 10,000 updates (override with `--steps`). `result.json` records the input and checkpoint SHA-256 digests, versions, device, optimizer, energy, maximum force, step and prediction counts. `relaxation_s` includes metric setup and all force evaluations in the optimizer. `total_s` spans input reading, hashing, model loading, warm-up, optimization and final XYZ writing. `metric.setup_s` is already included in `relaxation_s`. Compare the two accelerators with the same optimizer and inference settings.
+
+The final coordinates, energy and forces are written to `final.xyz` in extended XYZ format. The ASE trajectory and optimizer log are saved as `relax.traj` and `relax.log`. To independently check an endpoint, recompute its energy and forces with the original OMol model on CPU at the recorded coordinates. The process exits with status 1 if the requested step cap is reached before convergence and retains the final structure and JSON result.
