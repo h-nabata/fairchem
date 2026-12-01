@@ -161,6 +161,42 @@ input width 1–2048 and output width 16–512. The fused final radial projectio
 accepts hidden width 1–512. Unsupported layouts or transformation modes use the
 native path. Kernel compilation/execution errors propagate.
 
+### Compiled FP32 Wigner operations on Intel XPU
+
+Set `FAIRCHEM_XPU_COMPILED_WIGNER=1` before preparing a predictor with
+`execution_mode="umas_fast_portable"` to opt into the Triton-XPU producer and
+consumer and their force adjoints. They support eager and compiled execution
+for UMA-S with `lmax=mmax=2` and 1–256 sphere channels. The producer loads
+source and target features per degree, rotates them, multiplies by their
+radial coefficients, and writes the three buffers for the SO(2) linear
+layers. The consumer applies the inverse rotation and accumulates each edge
+into its target atom. Both first derivatives use FP32 and propagate coordinate
+gradients through Wigner and radial features. The Intel compiler must have
+fast math disabled. GPU atomic sums and different FP32 reduction orders can
+give slightly different forces and relaxation paths.
+
+The flag is off by default. During XPU Graph capture, autocast, forward-mode
+AD and functional transforms, the portable backend uses its existing dispatch.
+Requests for a differentiable backward in eager mode use native PyTorch
+adjoints for higher-order derivatives. The new atomic kernels also defer to
+the existing path when deterministic algorithms are requested. Non-XPU devices
+do not load these optional kernels. An unavailable Triton-XPU installation,
+invalid edge indices, or an incompatible math policy raises an error when the
+indicated operation requires it.
+
+For a geometry optimization, compare the same weights, task, input, dtype,
+optimizer and force threshold on each run. Set `compile=True` to compile the
+model. The existing optional `edge_chunk_size` pads to a multiple of that many
+edges using zero-envelope self-edges. It can reduce shape-dependent startup
+costs at the expense of extra work and memory. For example, 1056 maps
+28,646–29,536 physical edges to a single bucket of 29,568. Measure initial
+load/warm-up, the complete optimization time including all updates, and the
+peak XPU allocated and reserved memory. Check converged coordinates and forces
+with a CPU reference. A PyTorch trace with
+`fairchem_xpu::wigner_gather`, `fairchem_xpu::wigner_scatter`, and their
+`_adjoint` events verifies custom-operator dispatch.
+
+
 ```bash
 FAIRCHEM_XPU_FUSED_KERNELS=1 python -m \
   fairchem.core.models.uma.nn.xpu_wigner_benchmark \

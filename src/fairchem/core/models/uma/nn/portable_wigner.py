@@ -441,6 +441,13 @@ _VALIDATED_INDICES = OrderedDict()
 _VALIDATION_LOCK = threading.RLock()
 
 
+def _check_kernel_indices(index, num_nodes):
+    # New opaque operators accept arbitrary caller-provided indices. Independent
+    # aliases can mutate storage without incrementing this Tensor's version.
+    if index.numel() and bool(((index < 0) | (index >= num_nodes)).any()):
+        raise ValueError("edge indices are outside the node range")
+
+
 @torch.compiler.disable
 def _validate_kernel_indices(index, num_nodes):
     """Check raw-kernel bounds once per immutable topology, with bounded ownership."""
@@ -460,8 +467,7 @@ def _validate_kernel_indices(index, num_nodes):
         if version is not None and key in _VALIDATED_INDICES:
             _VALIDATED_INDICES.move_to_end(key)
             return
-    if index.numel() and bool(((index < 0) | (index >= num_nodes)).any()):
-        raise ValueError("edge indices are outside the node range")
+    _check_kernel_indices(index, num_nodes)
     size = index.untyped_storage().nbytes()
     if version is None or size > 32 * 1024 * 1024:
         return
@@ -506,6 +512,21 @@ def _want_xpu_kernel(*values):
     return strict_math_available()
 
 
+def _compiled_wigner_enabled(channels, first, *features):
+    return (
+        os.environ.get("FAIRCHEM_XPU_COMPILED_WIGNER", "0") == "1"
+        and first.device.type == "xpu"
+        and 0 < channels <= 256
+        and first.dtype == torch.float32
+        and all(t.device == first.device and t.dtype == torch.float32 for t in features)
+        and not torch.is_autocast_enabled("xpu")
+        and not torch.are_deterministic_algorithms_enabled()
+        and not torch._C._are_functorch_transforms_active()
+        and torch.autograd.forward_ad._current_level < 0
+        and not _CAPTURE_SAFE.get()
+    )
+
+
 def producer(x, edge_index, wigner, radial, channels):
     if (
         channels <= 0
@@ -522,6 +543,10 @@ def producer(x, edge_index, wigner, radial, channels):
         12 * channels,
     ):
         raise ValueError("Wigner/radial sizes must match the edge count and channels")
+    if _compiled_wigner_enabled(channels, x, wigner, radial):
+        from fairchem.core.models.uma.nn.xpu_compiled_producer import gather
+
+        return gather(x, edge_index, wigner, radial)
     if _want_xpu_kernel(x, wigner, radial) and edge_index.shape[1]:
         from fairchem.core.models.uma.nn.xpu_wigner_kernels import FusedProducer
 
@@ -551,6 +576,10 @@ def producer_projected(x, edge_index, wigner, radial, channels):
         or radial.bias.shape != (12 * channels,)
     ):
         raise ValueError("incompatible Wigner or radial projection shape")
+    if _compiled_wigner_enabled(channels, x, wigner, *radial):
+        from fairchem.core.models.uma.nn.xpu_compiled_producer import gather
+
+        return gather(x, edge_index, wigner, radial.materialize())
     if (
         edges
         and 1 <= radial.hidden.shape[1] <= 512
@@ -583,6 +612,11 @@ def consumer(g0, g1, g2, wigner, target, num_nodes, channels, residual=None):
     residual_compatible = residual is None or (
         residual.device == g0.device and residual.dtype == g0.dtype
     )
+    if residual_compatible and _compiled_wigner_enabled(channels, g0, g1, g2, wigner):
+        from fairchem.core.models.uma.nn.xpu_compiled_consumer import scatter
+
+        reduced = scatter(g0, g1, g2, wigner, target, num_nodes, channels)
+        return reduced if residual is None else reduced + residual
     if (
         edges
         and residual_compatible
