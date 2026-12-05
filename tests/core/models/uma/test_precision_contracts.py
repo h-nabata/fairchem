@@ -46,6 +46,40 @@ _SMALL = dict(
 _MOE = dict(num_experts=2, use_composition_embedding=True)
 
 
+@pytest.mark.parametrize(
+    "training,deterministic,order,method,cached,expected",
+    [
+        (True, True, "original", "cell", False, True),
+        (False, True, "original", "cell", False, False),
+        (True, False, "original", "cell", False, False),
+        (True, True, "spatial", "cell", False, False),
+        (True, True, "original", "bvh", False, False),
+        (True, True, "original", "cell", True, False),
+    ],
+)
+def test_seeded_cell_traversal_is_specific_to_uncached_training(
+    training, deterministic, order, method, cached, expected, monkeypatch
+):
+    class GraphCalled(Exception):
+        pass
+
+    def check_graph(*args, **kwargs):
+        assert kwargs["preserve_cell_order"] == expected
+        raise GraphCalled
+
+    model = eSCNMDBackbone(**_SMALL, use_dataset_embedding=False).train(training)
+    model.graph_edge_order = order
+    model.graph_search_method = method
+    if cached:
+        model._neighbor_cache = object()
+    monkeypatch.setattr(
+        torch, "are_deterministic_algorithms_enabled", lambda: deterministic
+    )
+    monkeypatch.setattr("fairchem.core.models.uma.escn_md.generate_graph", check_graph)
+    with pytest.raises(GraphCalled):
+        model._generate_graph({"pbc": torch.ones(1, 3, dtype=torch.bool)})
+
+
 def test_head_autocast_follows_input_device_after_migration():
     from torch._subclasses.fake_tensor import FakeTensorMode
 

@@ -118,6 +118,15 @@ predictor = pretrained_mlip.get_predict_unit(
 )
 ```
 
+With deterministic PyTorch algorithms enabled, UMA training follows the
+upstream cell traversal for small, uncached version-2 graphs using the original
+edge order and coordinates wrapped along periodic axes. Unwrapped coordinates
+can produce a different edge order for the same physical neighbor set. The random local rotation is sampled in edge order, which can affect
+the trajectory of a seeded optimizer. With a non-strict neighbor cap, this path
+uses at most 32,768 unpruned atom/image pairs (atom count times the largest
+image count in the batch). Larger graphs keep the bounded search. Strict
+neighbor caps retain their existing tie-selection policy at every size.
+
 For memory-limited runs, set `compact_angular_weights=True` to apply the
 original real/imaginary SO(2) weights in fast backends and reuse each degree's
 SO(3) weight in the l=2 backbone. Set `radial_layer_group_size=1` to project
