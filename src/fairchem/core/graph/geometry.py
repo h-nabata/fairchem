@@ -34,9 +34,31 @@ def needs_wide_image_math(images, lattice_rows):
     return (values.abs() >= image_precision_limits(widths)).any()
 
 
+@torch.compiler.assume_constant_result
+def _xpu_has_fp64(index):
+    # This property is fixed for a physical ordinal. Return only the bool to
+    # Dynamo; the C++ device properties object cannot be represented in FX.
+    try:
+        properties = torch.xpu.get_device_properties(index)
+    except (AttributeError, AssertionError, RuntimeError):
+        return False
+    return bool(getattr(properties, "has_fp64", False))
+
+
 def wide_image_device(device):
-    # Portable inference must work on XPU devices without native FP64.
-    return device if device.type in {"cpu", "cuda"} else torch.device("cpu")
+    """Choose an FP64 reduction device for this tensor's physical ordinal."""
+    if device.type in {"cpu", "cuda"}:
+        return device
+    if device.type == "xpu":
+        index = device.index
+        if index is None:
+            try:
+                index = torch.xpu.current_device()
+            except (AttributeError, AssertionError, RuntimeError):
+                return torch.device("cpu")
+        if _xpu_has_fp64(index):
+            return torch.device("xpu", index)
+    return torch.device("cpu")
 
 
 def wrap_positions(

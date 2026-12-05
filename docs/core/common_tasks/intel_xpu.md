@@ -97,6 +97,9 @@ channels in the network dtype. This reduces accumulation error when a
 periodic cell is replicated many times. The
 validation script probes FP64 `index_add` and its backward operation as well
 as reporting the device's `has_fp64` property when available.
+Wrapped periodic graphs use physical lattice images and the original Cartesian endpoints for edge geometry.
+Large image translations use FP64 on XPU devices that report `has_fp64`, with a CPU fallback.
+Images beyond the consecutive-integer range of FP64 use local integer differences to preserve short bonds.
 
 MoLE merging now preserves the loaded parameter and buffer dtypes, including
 mixed FP32/FP64 buffers. Synthetic CPU FP64 merged/unmerged calculations are
