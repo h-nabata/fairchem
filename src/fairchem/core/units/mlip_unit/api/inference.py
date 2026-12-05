@@ -141,6 +141,21 @@ class MLIPInferenceCheckpoint:
     tasks_config: dict
 
 
+def validate_checkpoint_chunk_size(size: int | None) -> int | None:
+    """Return a Python integer accepted by Tensor.split on the edge axis."""
+    if size is None:
+        return None
+    if (
+        isinstance(size, bool)
+        or not isinstance(size, Integral)
+        or not 1 <= int(size) <= torch.iinfo(torch.int64).max
+    ):
+        raise ValueError(
+            "activation_checkpoint_chunk_size must be a positive integer in the int64 range"
+        )
+    return int(size)
+
+
 @dataclass
 class InferenceSettings:
     # Flag to enable or disable the use of tf32 data type for inference.
@@ -277,6 +292,9 @@ class InferenceSettings:
     quintic_radial_intervals: int = 1024
     quintic_radial_max_bytes: int = 256 * 1024**2
 
+    # Maximum edges per recomputed UMA embedding or message-passing chunk.
+    activation_checkpoint_chunk_size: int | None = None
+
     def __post_init__(self):
         if isinstance(self.series_b, Mapping):
             self.series_b = SeriesBSettings(**dict(self.series_b))
@@ -367,6 +385,16 @@ class InferenceSettings:
                 ):
                     raise ValueError(f"{name} must be a positive integer")
                 setattr(self, name, int(value))
+        self.activation_checkpoint_chunk_size = validate_checkpoint_chunk_size(
+            self.activation_checkpoint_chunk_size
+        )
+        if (
+            self.activation_checkpoint_chunk_size is not None
+            and not self.activation_checkpointing
+        ):
+            raise ValueError(
+                "activation_checkpoint_chunk_size requires activation_checkpointing=True"
+            )
         if (
             isinstance(self.neighbor_skin, bool)
             or not isinstance(self.neighbor_skin, Real)

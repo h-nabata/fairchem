@@ -10,6 +10,7 @@ from __future__ import annotations
 import copy
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 import torch
 from ase.build import molecule
@@ -427,3 +428,51 @@ def test_per_system_pnorm_is_batch_independent_and_legacy_pnorm_is_preserved():
     )
     torch.testing.assert_close(independent(x), torch.tensor([[1 / 3, 2 / 3]]))
     torch.testing.assert_close(independent(repeated)[0], independent(x)[0])
+
+
+@pytest.mark.parametrize("size", [None, 7])
+def test_inference_checkpoint_chunk_size_reaches_embeddings_and_blocks(size):
+    from fairchem.core.models.uma.escn_md import (
+        ESCNMD_DEFAULT_EDGE_ACTIVATION_CHECKPOINT_CHUNK_SIZE,
+    )
+
+    settings = InferenceSettings(
+        activation_checkpointing=True, activation_checkpoint_chunk_size=size
+    )
+    overrides = eSCNMDBackbone.build_inference_settings(settings)
+    assert ("activation_checkpoint_chunk_size" in overrides) == (size is not None)
+    # build_inference_settings also supplies model options unrelated to chunk size.
+    model = eSCNMDBackbone(**(_SMALL | overrides | {"use_dataset_embedding": False}))
+    expected = size or ESCNMD_DEFAULT_EDGE_ACTIVATION_CHECKPOINT_CHUNK_SIZE
+    assert model.edge_degree_embedding.activation_checkpoint_chunk_size == expected
+    assert all(
+        block.edge_wise.activation_checkpoint_chunk_size == expected
+        for block in model.blocks
+    )
+
+
+@pytest.mark.parametrize("size", [0, -1, True, 1.5, 2**63])
+def test_inference_rejects_invalid_checkpoint_chunk_size(size):
+    with pytest.raises(ValueError, match="positive integer"):
+        InferenceSettings(activation_checkpoint_chunk_size=size)
+
+
+def test_inference_checkpoint_chunk_size_requires_checkpointing():
+    with pytest.raises(ValueError, match="requires activation_checkpointing"):
+        InferenceSettings(
+            activation_checkpointing=False, activation_checkpoint_chunk_size=7
+        )
+
+
+def test_direct_model_normalizes_checkpoint_chunk_size():
+    model = eSCNMDBackbone(
+        **_SMALL,
+        use_dataset_embedding=False,
+        activation_checkpointing=True,
+        activation_checkpoint_chunk_size=np.int64(2),
+    )
+    size = model.edge_degree_embedding.activation_checkpoint_chunk_size
+    assert type(size) is int
+    assert len(torch.zeros(5).split(size)) == 3
+    with pytest.raises(ValueError, match="int64"):
+        eSCNMDBackbone(**_SMALL, activation_checkpoint_chunk_size=2**63)

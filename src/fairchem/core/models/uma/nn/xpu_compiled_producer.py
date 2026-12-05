@@ -138,6 +138,11 @@ def _launch(x, index, w, radial, g0, g1, g2, dx, dw, dr, backward):
     if not edges:
         return
     block = triton.next_power_of_2(2 * channels)
+    # B70 high-precision UMA-S uses 128 sphere channels. Fewer subgroups
+    # per edge improve occupancy for its 256-lane endpoint pair.
+    warps = 4
+    if channels == 128:
+        warps = 1 if backward else 2
     block_shapes = ((0, 0, 1, 0), (1, 1, 3, 1), (2, 4, 5, 10))
     with torch.xpu.device(x.device):
         for degree, start, width, offset in block_shapes:
@@ -161,7 +166,7 @@ def _launch(x, index, w, radial, g0, g1, g2, dx, dw, dr, backward):
                 channels,
                 block,
                 backward,
-                num_warps=4,
+                num_warps=warps,
                 enable_fp_fusion=False,
             )
 

@@ -675,7 +675,7 @@ def test_chunked_adjoint_accumulates_into_one_owned_node_tensor():
 
 
 @pytest.mark.skipif(not torch.xpu.is_available(), reason="Requires a real Intel XPU")
-@pytest.mark.parametrize("channels", [7, 64])
+@pytest.mark.parametrize("channels", [7, 64, 128])
 def test_compiled_xpu_consumer_and_force_adjoint(channels, monkeypatch):
     from fairchem.core.models.uma.nn import xpu_compiled_consumer  # noqa: F401
 

@@ -171,7 +171,13 @@ source and target features per degree, rotates them, multiplies by their
 radial coefficients, and writes the three buffers for the SO(2) linear
 layers. The consumer applies the inverse rotation and accumulates each edge
 into its target atom. Both first derivatives use FP32 and propagate coordinate
-gradients through Wigner and radial features. The Intel compiler must have
+gradients through Wigner and radial features. For the 128-channel UMA-S shape,
+the producer uses two subgroups per edge for the forward pass and one for
+the first adjoint. The scatter adjoint processes eight independent edges per
+workgroup and masks incomplete edge tiles. Channel sums use FP32 and address
+offsets retain their 64-bit range. These launch choices were profiled on Arc
+Pro B70; other channel widths keep one edge per scatter-adjoint workgroup.
+The Intel compiler must have
 fast math disabled. GPU atomic sums and different FP32 reduction orders can
 give slightly different forces and relaxation paths.
 
@@ -227,6 +233,10 @@ requests energy, forces and stress together, avoiding duplicate model evaluation
 inside each timing sample. It records the settings and checks against the CPU
 reference. Its small built-in structures do not predict production MD throughput;
 measure the actual sequence, including neighbor rebuilds and cold preparation.
+
+### Native activation checkpointing for dense periodic systems
+
+With the UMA `general` backend, set `activation_checkpointing=True` to recompute edge embeddings and message-passing chunks during backward. The optional `activation_checkpoint_chunk_size` sets the maximum number of edges per recomputed chunk. Existing checkpoints without a custom value use 131,072 edges when checkpointing is enabled. Smaller chunks can reduce peak GPU memory and add launches or recomputation overhead. `edge_chunk_size` separately controls padding of the edge count. Compare peak memory and step time on the target structure using the [periodic MD benchmark](../../../benchmarks/uma/README.md).
 
 ## Curvature and batches
 

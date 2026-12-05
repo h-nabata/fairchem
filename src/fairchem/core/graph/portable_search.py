@@ -139,20 +139,27 @@ def source_cloud(
                 * torch.finfo(atom_pos.dtype).eps
                 * (atoms.abs().amax() + offsets.abs().amax() + prune + 1)
             )
-            # A flattened, atom-major walk bounds both image and atom
-            # dimensions and already emits the required traversal order.
-            for start in range(0, n * count, 32768):
-                flat = torch.arange(start, min(start + 32768, n * count), device=device)
-                atom = flat // count
-                image = flat % count
-                positions = atoms[atom] + offsets[image]
+            # Broadcast whole image rows where possible. Even an unusually
+            # small unit cell cannot make a single temporary exceed the cap.
+            tile = max(1, 32768 // count) * count if 0 < count <= 32768 else 32768
+            cutoff_sq = (prune + margin) ** 2
+            for start in range(0, n * count, tile):
+                stop = min(start + tile, n * count)
+                if count <= tile:
+                    positions = (
+                        atoms[start // count : stop // count, None] + offsets
+                    ).flatten(0, 1)
+                else:
+                    indices = torch.arange(start, stop, device=device)
+                    positions = atoms[indices // count] + offsets[indices % count]
                 delta = (lower - positions).clamp_min(0) + (
                     positions - upper
                 ).clamp_min(0)
-                keep = delta.square().sum(-1) <= (prune + margin) ** 2
-                sources.append(atom[keep] + atom_start)
-                images.append(image[keep] + image_start)
-                del positions, delta, keep
+                selected = (delta.square().sum(-1) <= cutoff_sq).nonzero().flatten()
+                selected.add_(start)
+                sources.append(selected // count + atom_start)
+                images.append(selected % count + image_start)
+                del positions, delta, selected
         atom_start += n
         image_start += count
     if not sources:

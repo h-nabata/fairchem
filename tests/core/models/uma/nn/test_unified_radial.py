@@ -35,36 +35,34 @@ class TestUnifiedRadialMLP:
 
         return rad_funcs
 
-    def test_unified_matches_per_layer(self, radial_mlp_list):
-        """Test that unified radial outputs match per-layer RadialMLP outputs."""
+    @pytest.mark.parametrize(
+        ("dtype", "atol", "rtol"),
+        [(torch.float32, 2e-5, 2e-6), (torch.float64, 1e-12, 1e-12)],
+    )
+    @torch.no_grad()
+    def test_unified_matches_per_layer(self, radial_mlp_list, dtype, atol, rtol):
+        """Compare both precisions with independent double-precision MLPs."""
         from fairchem.core.models.uma.nn.unified_radial import (
             create_unified_radial_mlp,
         )
 
-        unified = create_unified_radial_mlp(radial_mlp_list)
-
-        # Create test input
+        unified = create_unified_radial_mlp(radial_mlp_list).to(dtype)
         torch.manual_seed(123)
-        E = 500  # number of edges
-        x_edge = torch.randn(E, 64)  # edge features
+        x_edge = torch.randn(500, 64)
+        outputs = unified(x_edge.to(dtype))
+        assert len(outputs) == len(radial_mlp_list)
 
-        # Compute per-layer outputs
-        per_layer_outputs = [mlp(x_edge) for mlp in radial_mlp_list]
-
-        # Compute unified output
-        unified_outputs = unified(x_edge)
-
-        # Compare
-        assert len(unified_outputs) == len(per_layer_outputs)
-        for i, (unified_out, per_layer_out) in enumerate(
-            zip(unified_outputs, per_layer_outputs)
-        ):
+        # Concatenation changes the GEMM shape. Even strictly FP32 kernels may
+        # sum the first projection in different orders. Use a common reference.
+        for layer, (actual, mlp) in enumerate(zip(outputs, radial_mlp_list)):
+            expected = mlp.double()(x_edge.double())
+            assert actual.dtype == dtype
             torch.testing.assert_close(
-                unified_out,
-                per_layer_out,
-                atol=1e-6,
-                rtol=1e-6,
-                msg=f"Layer {i} output mismatch",
+                actual.double(),
+                expected,
+                atol=atol,
+                rtol=rtol,
+                msg=lambda message, layer=layer: f"Radial layer {layer}: {message}",
             )
 
     def test_unified_output_shapes(self, radial_mlp_list):

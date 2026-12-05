@@ -64,11 +64,8 @@ def sum_partitions(x: torch.Tensor, partition_idxs: torch.Tensor) -> torch.Tenso
 def get_counts(x: torch.Tensor, length: int):
     dtype = x.dtype
     device = x.device
-    return torch.zeros(length, device=device, dtype=dtype).scatter_reduce(
-        dim=0,
-        index=x,
-        src=torch.ones(x.shape[0], device=device, dtype=dtype),
-        reduce="sum",
+    return torch.zeros(length, device=device, dtype=dtype).scatter_add_(
+        0, x, torch.ones((), device=device, dtype=dtype).expand_as(x)
     )
 
 
@@ -773,10 +770,18 @@ def _cell_candidates(
     cell_to_occupied = None
     if num_grid_cells <= 4 * len(source_atom_grid_id):
         cell_to_occupied = torch.full(
-            (num_grid_cells + 1,), -1, device=device, dtype=torch.long
+            (num_grid_cells + 1,),
+            len(occupied_grid_ids),
+            device=device,
+            dtype=torch.long,
         )
         cell_to_occupied[occupied_grid_ids] = torch.arange(
             len(occupied_grid_ids), device=device
+        )
+        # Missing and out-of-bounds stencil cells map to a zero count.
+        # Positive-count groups still reference the original occupied rows.
+        grid_cell_atom_count = torch.cat(
+            (grid_cell_atom_count, grid_cell_atom_count.new_zeros(1))
         )
     tile = max(1, _STENCIL_TILE // num_padding_grid_cells)
     source_parts, target_parts, squared_parts = [], [], []
@@ -804,11 +809,12 @@ def _cell_candidates(
             occupied = torch.searchsorted(occupied_grid_ids, keys).clamp_max(
                 len(occupied_grid_ids) - 1
             )
+            counts = torch.where(
+                occupied_grid_ids[occupied] == keys, grid_cell_atom_count[occupied], 0
+            )
         else:
-            occupied = cell_to_occupied[keys].clamp_min(0)
-        counts = torch.where(
-            occupied_grid_ids[occupied] == keys, grid_cell_atom_count[occupied], 0
-        )
+            occupied = cell_to_occupied[keys]
+            counts = grid_cell_atom_count[occupied]
         ends = counts.cumsum(0)
         total = int(ends[-1])
         # Bound atom pairs even when one occupied bin contains a dense cluster.
