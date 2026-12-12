@@ -120,14 +120,24 @@ def source_cloud(
         return sources, images, atom_pos[sources] + pbc_offsets[images]
     sources, images = [], []
     # Reduce target bounds once, including arbitrary target subsets.
-    indices = target_images.long()[:, None].expand(-1, 3)
-    lower_bounds = atom_pos.new_full((len(natoms), 3), math.inf)
-    upper_bounds = atom_pos.new_full((len(natoms), 3), -math.inf)
-    lower_bounds.scatter_reduce_(0, indices, target_pos, reduce="amin")
-    upper_bounds.scatter_reduce_(0, indices, target_pos, reduce="amax")
-    sizes = torch.stack(
-        (natoms, cells_per_image, lower_bounds[:, 0].isfinite()), dim=1
-    ).tolist()
+    if len(natoms) == 1:
+        if not len(target_pos):
+            empty = torch.empty(0, device=device, dtype=torch.long)
+            return empty, empty, atom_pos.new_empty((0, 3))
+        # All targets belong to the only system. Both tile sizes are known
+        # without copying atom/image counts back from the accelerator.
+        lower_bounds = target_pos.amin(0, keepdim=True)
+        upper_bounds = target_pos.amax(0, keepdim=True)
+        sizes = [(len(atom_pos), len(pbc_offsets), True)]
+    else:
+        indices = target_images.long()[:, None].expand(-1, 3)
+        lower_bounds = atom_pos.new_full((len(natoms), 3), math.inf)
+        upper_bounds = atom_pos.new_full((len(natoms), 3), -math.inf)
+        lower_bounds.scatter_reduce_(0, indices, target_pos, reduce="amin")
+        upper_bounds.scatter_reduce_(0, indices, target_pos, reduce="amax")
+        sizes = torch.stack(
+            (natoms, cells_per_image, lower_bounds[:, 0].isfinite()), dim=1
+        ).tolist()
     atom_start = image_start = 0
     for system, (n, count, has_targets) in enumerate(sizes):
         if n and has_targets:
