@@ -1,5 +1,7 @@
 # XeUMA 試験版と測定記録
 
+**統合版の最新結果は [FP32 の 10 系比較](FP32.md) を参照。** 以下の初期試験後に CPU の自動分割、近接探索の検査統合、Wigner のコピー削減を追加した。
+
 2026-12-12 JST、`intel-xpu-fp32` の `28537a92` から開発。対象は UMA-S-1.2.1 の推論。既存の重み変換、MoLE 統合、微分、ASE 互換性を利用し、[XeUMACalculator](../../src/xeuma/__init__.py) から候補を切り替える。標準の FAIRChemCalculator に混合精度や時間予測を自動適用しない。
 
 **現時点で確認した効果は CPU での辺分割による時間短縮と、再計算によるメモリ削減。** 両者の最良値は設定が異なる。B70 は並行する LLM 実験が排他ロックを保持していたため、新しいコードによる GPU 計測を保留した。B70 向けには既存トレース解析、オフラインでの最終命令確認、ESIMD 単体の事前コンパイルまで実施した。48 ms、35 ms、同条件の RTX 5070 Ti Nitro 超えはいずれも未確認。
@@ -26,7 +28,7 @@ print(energy, forces, atoms.calc.last_validation)
 - 既定ではエネルギーを先に要求しても力まで一度に計算する。同じ構造の二度目の要求では ASE の結果を使う。エネルギーのみの場合は `joint_forces=False` を指定する。
 - FP32 の `auto` は CPU で `portable`、XPU で `shared` を選ぶ。XPU の `checked` は各演算で検査する対照群。`portable` は微分可能な PyTorch 版、`general` は汎用実装。`compile=True` はモデルのコンパイルを指定する。専用 Wigner は `compile=False` でも使用可能。
 - `backend="graph"` は XPU の既存の数値ブロック再生を選ぶ。捕捉に対応した PyTorch 経路を使い、辺分割との併用は無効。`graph_counts()` で呼び出し、捕捉、失敗、再生を確認できる。近接探索から力の出力までの全体の捕捉は未実装。
-- `edge_chunk_size` は辺数のパディング単位。`edge_tile` は各層で一度に扱う辺の上限。`recompute="none"` は逆伝播用の中間値を保存、`"alternate"` は第 0、2、… 層で再計算、`"all"` は全層で再計算する。既定では分割しない。
+- `edge_chunk_size` は辺数のパディング単位。`edge_tile` は各層で一度に扱う辺の上限。`recompute="none"` は逆伝播用の中間値を保存、`"alternate"` は第 0、2、… 層で再計算、`"all"` は全層で再計算する。CPU の通常の FP32 eager 推論は auto で 2,048 辺を超える場合に分割する。XPU は既定では分割しない。
 - `neighbor_skin` は既存の候補近接リスト用の余裕幅（Å）。距離や特徴量の再計算は継続する。`hessian=True` はタスクの Hessian を有効にし、高階微分の要求時は PyTorch の Wigner 演算を使う。
 - `three_m=True`、`fma="on"`、`fma="explicit"` は個別の実験。FMA は専用 XPU 経路に限る。FP32 でも縮約順序の違いや atomic 加算によりビット一致は保証しない。
 - B 系列は `precision="bf16"`、`"bf16_3prod"`、`"bf16_split2"` で明示する。汎用実装でコンパイルと Hessian を無効にして使う。C 系列の [armijo_step](../../src/xeuma/search.py) は独立した関数として呼び出す。
