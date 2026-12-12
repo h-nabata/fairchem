@@ -1,4 +1,4 @@
-"""Small-system physical diagnostics with the same trained model as the E/F run."""
+"""Molecular and periodic diagnostics with the same trained model as the E/F run."""
 
 from __future__ import annotations
 
@@ -16,7 +16,7 @@ from xeuma import XeUMACalculator
 from benchmarks.xeuma.bench import _digest, _input
 
 
-def diagnostics(model, device, *, tile, three_m):
+def diagnostics(model, device, *, tile, three_m, structure="benzene36"):
     if torch.device(device).type == "xpu" and torch.xpu.device_count() != 1:
         raise RuntimeError("isolate one idle XPU for this benchmark")
     options = dict(
@@ -27,27 +27,27 @@ def diagnostics(model, device, *, tile, three_m):
         three_m=three_m,
         neighbor_skin=0.4,
     )
-    water = _input("water")
-    water.info.update(charge=0, spin=1)
-    water.calc = calc = XeUMACalculator(**options, hessian=True)
+    frame = _input(structure)
+    frame.info.update(charge=0, spin=1)
+    frame.calc = calc = XeUMACalculator(**options, hessian=True)
     torch.manual_seed(7104)
 
     def ef(atoms, calculator):
         f = calculator.get_forces(atoms)
         return calculator.get_potential_energy(atoms), f.astype(float)
 
-    e, f = ef(water, calc)
-    h = calc.get_property("hessian", water).astype(float)
+    e, f = ef(frame, calc)
+    h = calc.get_property("hessian", frame).astype(float)
     rotation = Rotation.from_rotvec([0.3, -0.5, 0.1]).as_matrix()
-    transformed = water.copy()
-    transformed.positions[:] = water.positions @ rotation.T + [1.0, -2.0, 0.5]
+    transformed = frame.copy()
+    transformed.positions[:] = frame.positions @ rotation.T + [1.0, -2.0, 0.5]
     e2, f2 = ef(transformed, calc)
 
     def central(step, calculator):
         num_f, num_h = [], []
-        for i in range(9):
-            plus = water.copy()
-            minus = water.copy()
+        for i in range(frame.positions.size):
+            plus = frame.copy()
+            minus = frame.copy()
             plus.positions.flat[i] += step
             minus.positions.flat[i] -= step
             ep, fp = ef(plus, calculator)
@@ -70,11 +70,11 @@ def diagnostics(model, device, *, tile, three_m):
 
     # A short, initially stationary NVE sanity check, with finite displacement
     # from the equilibrium structure. No thermostat or velocity rescaling.
-    dynamics = VelocityVerlet(water, timestep=0.25 * units.fs)
+    dynamics = VelocityVerlet(frame, timestep=0.25 * units.fs)
     total = []
-    dynamics.attach(lambda: total.append(float(water.get_total_energy())), interval=1)
+    dynamics.attach(lambda: total.append(float(frame.get_total_energy())), interval=1)
     dynamics.run(20)
-    water.calc = None
+    frame.calc = None
     del dynamics, calc
     si = _input("si64")
     crystal = XeUMACalculator(**options, task_name="omat")
@@ -109,8 +109,9 @@ def diagnostics(model, device, *, tile, three_m):
         "tile": tile,
         "three_m": three_m,
         "skin_A": 0.4,
-        "water_omol": {
-            "rigid_motion_energy_eV_atom": abs(e - e2) / len(water),
+        f"{structure}_omol": {
+            "natoms": len(frame),
+            "rigid_motion_energy_eV_atom": abs(e - e2) / len(frame),
             "rotated_force_max_error_eV_A": float(np.max(np.abs(f @ rotation.T - f2))),
             "net_force_eV_A": float(np.linalg.norm(f.sum(axis=0))),
             "central_0.002_A": small,
@@ -131,6 +132,9 @@ def diagnostics(model, device, *, tile, three_m):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", type=Path, required=True)
+    parser.add_argument(
+        "--structure", choices=("benzene36", "water"), default="benzene36"
+    )
     parser.add_argument("--device", default="cpu")
     parser.add_argument("--edge-tile", type=int)
     parser.add_argument("--three-m", action="store_true")
@@ -138,7 +142,11 @@ if __name__ == "__main__":
     print(
         json.dumps(
             diagnostics(
-                args.model, args.device, tile=args.edge_tile, three_m=args.three_m
+                args.model,
+                args.device,
+                tile=args.edge_tile,
+                three_m=args.three_m,
+                structure=args.structure,
             ),
             indent=2,
             allow_nan=False,

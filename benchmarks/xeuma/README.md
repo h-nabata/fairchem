@@ -1,6 +1,6 @@
 # XeUMA 試験版と測定記録
 
-**統合版の最新結果は [FP32 の 10 系比較](FP32.md) を参照。** 以下の初期試験後に CPU の自動分割、近接探索の検査統合、Wigner のコピー削減を追加した。
+**性能と精度は [30〜300 原子の標準検証](MEDIUM.md) で評価する。** 分子と周期系を含め、系別の速度低下も確認する。[従来の 10 系比較](FP32.md) には小分子、CPP と 1,000 原子の Si も含めた。以下は初期試験の記録で、その後 CPU の自動分割、近接探索の検査統合、Wigner のコピー削減を追加した。
 
 2026-12-12 JST、`intel-xpu-fp32` の `28537a92` から開発。対象は UMA-S-1.2.1 の推論。既存の重み変換、MoLE 統合、微分、ASE 互換性を利用し、[XeUMACalculator](../../src/xeuma/__init__.py) から候補を切り替える。標準の FAIRChemCalculator に混合精度や時間予測を自動適用しない。
 
@@ -14,7 +14,7 @@
 from ase.build import molecule
 from xeuma import XeUMACalculator
 
-atoms = molecule("H2O")
+atoms = molecule("C60")
 atoms.info.update(charge=0, spin=1)
 atoms.calc = XeUMACalculator(
     model="uma-s-1p2p1", task_name="omol", device="xpu:0",
@@ -105,7 +105,7 @@ if step.accepted:
     atoms.set_positions(step.atoms.positions)
 ```
 
-## 再現手順
+## 初期試験の再現手順
 
 フォークのルートで実行する。依存パッケージを用意し、`MODEL` と `CPP` にそれぞれ取得済みの UMA-S-1.2.1 チェックポイントと `cpp_4.xyz` の絶対パスを設定する。ベンチマークは出力先の上書きを拒否する。参照ファイルとの照合にはモデル、入力、タスク、原子数、物理量、seed の一致が必要。
 
@@ -118,8 +118,8 @@ cpu=("${bench[@]}" --seed 7103 --warmup 1 --repeats 3 --device cpu)
 "${cpu[@]}" --out base
 "${cpu[@]}" --edge-tile 2048 --out saved --reference base/values.npz
 "${cpu[@]}" --edge-tile 2048 --recompute all --out small --reference base/values.npz
-python -m benchmarks.xeuma.physics --model "$MODEL" --edge-tile 512 --three-m
-OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 python -m benchmarks.xeuma.armijo --model "$MODEL"
+python -m benchmarks.xeuma.physics --model "$MODEL" --structure water --edge-tile 512 --three-m
+OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 python -m benchmarks.xeuma.armijo --model "$MODEL" --structure water
 python -m benchmarks.xeuma.sync_audit > inventory.json
 python -m benchmarks.xeuma.wigner_isa --sweep > isa.csv
 ```

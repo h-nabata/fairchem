@@ -30,16 +30,31 @@ def _digest(path):
         return hashlib.file_digest(handle, "sha256").hexdigest()
 
 
-_CELLS = {f"si{8 * n**3}": n for n in range(1, 6)}
-_BUILTIN = {"water", "ammonia", "benzene", *_CELLS}
+_CELLS = {f"si{8 * n**3}": ("Si", "diamond", 5.43, (n,) * 3) for n in range(1, 6)}
+_CELLS["nacl288"] = ("NaCl", "rocksalt", 5.64, (3, 3, 4))
+_MOLECULES = {
+    "water": ("H2O", 1, 0.0),
+    "ammonia": ("NH3", 1, 0.0),
+    "benzene": ("C6H6", 1, 0.0),
+    "benzene36": ("C6H6", 3, 3.6),
+    "c60": ("C60", 1, 0.0),
+    "c120": ("C60", 2, 10.2),
+}
+_BUILTIN = {*_CELLS, *_MOLECULES}
 
 
 def _input(name):
     if name in _CELLS:
-        atoms = bulk("Si", "diamond", a=5.43, cubic=True).repeat((_CELLS[name],) * 3)
+        formula, lattice, a, repeats = _CELLS[name]
+        atoms = bulk(formula, lattice, a=a, cubic=True).repeat(repeats)
         atoms.positions[0, 0] += 0.04
-    elif name in _BUILTIN:
-        atoms = molecule({"water": "H2O", "ammonia": "NH3", "benzene": "C6H6"}[name])
+    elif name in _MOLECULES:
+        formula, count, spacing = _MOLECULES[name]
+        atoms = molecule(formula)
+        for i in range(1, count):
+            layer = molecule(formula)
+            layer.translate([0.4 * i, 0.0, spacing * i])
+            atoms += layer
         atoms.positions[1] += [0.023, -0.004, 0.011]
     else:
         atoms = read(name)
@@ -266,8 +281,8 @@ def main():
     )
     parser.add_argument(
         "--structure",
-        default="water",
-        help="water, ammonia, benzene, si8/64/216/512/1000 or ASE file",
+        default="c60",
+        help=f"{', '.join(sorted(_BUILTIN))} or ASE file (default: c60)",
     )
     parser.add_argument("--task", default="omol")
     parser.add_argument("--device", default="cpu")

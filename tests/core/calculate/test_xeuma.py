@@ -136,6 +136,74 @@ def test_size_sweep_geometries(name, size, pbc):
     assert np.isfinite(atoms.positions).all()
 
 
+def test_medium_sweep_default_and_legacy():
+    from benchmarks.xeuma.bench import _input
+    from benchmarks.xeuma.sweep import cases, parse_args
+
+    cli = ["--model", "model.pt", "--out", "out", "--device", "xpu:0"]
+    defaults = list(cases(parse_args(cli)))
+    assert [name for name, _, _ in defaults] == [
+        "benzene36",
+        "c60",
+        "si64",
+        "c120",
+        "si216",
+        "nacl288",
+    ]
+    for (_, structure, periodic), n in zip(
+        defaults, (36, 60, 64, 120, 216, 288), strict=True
+    ):
+        atoms = _input(structure)
+        assert len(atoms) == n
+        assert (atoms.pbc == periodic).all()
+        assert periodic == (n in (64, 216, 288))
+        np.testing.assert_array_equal(atoms.positions, _input(structure).positions)
+    legacy = parse_args([*cli, "--cpp", "cpp.xyz"])
+    assert [label for label, *_ in cases(legacy)] == [
+        "water",
+        "ammonia",
+        "benzene",
+        "si8",
+        "si64",
+        "si216",
+        "si1000",
+        "cpp",
+    ]
+    with pytest.raises(SystemExit):
+        parse_args([*cli, "--suite", "medium", "--cpp", "cpp.xyz"])
+
+
+def test_medium_sweep_checks_external_structures(tmp_path):
+    from ase import Atoms
+
+    from benchmarks.xeuma.sweep import cases
+
+    path = tmp_path / "rubrene.extxyz"
+    args = SimpleNamespace(suite="medium", rubrene=path, valinomycin=None)
+    for n, periodic in ((3, False), (301, False), (70, True)):
+        Atoms("C" * n, pbc=periodic, cell=[20] * 3).write(path)
+        with pytest.raises(ValueError, match="nonperiodic 70-atom"):
+            list(cases(args))
+    Atoms("C70").write(path)
+    assert ("rubrene", str(path), False) in list(cases(args))
+
+
+def test_medium_metrics_count_each_system_once_and_expose_regressions():
+    from benchmarks.xeuma.sweep import medium_metrics
+
+    reports = {
+        "c60": {"contract": {"natoms": 60}, "speedup": 0.5},
+        "si216": {"contract": {"natoms": 216}, "speedup": 2},
+    }
+    result = medium_metrics(reports)
+    assert result["geometric_mean_speedup"] == pytest.approx(1)
+    assert result["minimum_speedup"] == 0.5
+    assert result["slower_systems"] == ["c60"]
+    reports["c60"]["contract"]["natoms"] = 3
+    with pytest.raises(ValueError, match="Unexpected medium system"):
+        medium_metrics(reports)
+
+
 def test_sweep_rejects_unpaired_timing():
     from benchmarks.xeuma.sweep import summarize
 
