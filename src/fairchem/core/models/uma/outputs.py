@@ -308,6 +308,27 @@ def _edge_virial_gradients(energy, pos, cell, batch, edges, training, retain_gra
     return grad_pos, virial
 
 
+def _use_xpu_stress_gradients(
+    device_type: str, training: bool, retain_graph: bool
+) -> bool:
+    return (
+        device_type == "xpu"
+        and torch.compiler.is_compiling()
+        and not training
+        and not retain_graph
+        and not gp_utils.initialized()
+    )
+
+
+@torch.compiler.disable
+def _xpu_stress_gradients(
+    energy: torch.Tensor, pos: torch.Tensor, cell: torch.Tensor
+) -> tuple[torch.Tensor, ...]:
+    # Dynamo can retry tracing autograd.grad on every stress evaluation.
+    # Make the boundary explicit while leaving the FP64 virial in the graph.
+    return _energy_gradients(energy, (pos, cell), create_graph=False)
+
+
 def compute_forces_and_stress(
     energy_part: torch.Tensor,
     pos: torch.Tensor,
@@ -380,9 +401,15 @@ def compute_forces_and_stress(
         virial = (grad_strain + grad_strain.mT) * 0.5
         return -grad_pos, (virial / volume[:, None, None]).reshape(-1, 9)
 
-    grads = _energy_gradients(
-        energy_part, (pos, cell), create_graph=training, retain_graph=retain_graph
-    )
+    if (
+        _use_xpu_stress_gradients(pos.device.type, training, retain_graph)
+        and pos.device == cell.device == energy_part.device == batch.device
+    ):
+        grads = _xpu_stress_gradients(energy_part, pos, cell)
+    else:
+        grads = _energy_gradients(
+            energy_part, (pos, cell), create_graph=training, retain_graph=retain_graph
+        )
     num_systems = cell.shape[0]
 
     # The strict virial needs FP64 products as well as an FP64 sum: large
