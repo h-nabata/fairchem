@@ -19,12 +19,10 @@ from __future__ import annotations
 import argparse
 import copy
 import gc
-import hashlib
 import json
 import platform
 import subprocess
 import time
-from functools import lru_cache
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 
@@ -588,6 +586,7 @@ def run_case(args, atoms, task, device, merge_mole, stress=False, progress=None)
     Load a fresh predictor so each timing retains its chosen MoLE configuration.
     """
     from fairchem.core import FAIRChemCalculator, pretrained_mlip
+    from fairchem.core.regression_suite.execution.runner import checkpoint_digest
 
     def stage(name):
         if progress is not None:
@@ -600,6 +599,10 @@ def run_case(args, atoms, task, device, merge_mole, stress=False, progress=None)
     memory = {}
     try:
         stage("load_model")
+        requested = Path(args.model)
+        requested_hash = (
+            checkpoint_digest(str(requested)) if requested.is_file() else None
+        )
         if device.type == "xpu":
             memory["load_model"] = {
                 "before": _xpu_memory_snapshot(device, reset_peak=True)
@@ -706,10 +709,12 @@ def run_case(args, atoms, task, device, merge_mole, stress=False, progress=None)
         result["execution"] = _execution_report(predictor, settings, compiled_regions)
         checkpoint = getattr(predictor, "_inference_model_path", None)
         if isinstance(checkpoint, (str, Path)) and Path(checkpoint).is_file():
-            checkpoint = Path(checkpoint)
-            result["checkpoint_sha256"] = _checkpoint_digest(
-                checkpoint, checkpoint.stat().st_mtime_ns
-            )
+            result["checkpoint_sha256"] = checkpoint_digest(str(checkpoint))
+            if (
+                requested_hash is not None
+                and requested_hash != result["checkpoint_sha256"]
+            ):
+                raise ValueError("checkpoint changed during validation")
         completed = True
     finally:
         # Detach the copied structure's calculator even when evaluation fails.
@@ -736,15 +741,6 @@ def run_case(args, atoms, task, device, merge_mole, stress=False, progress=None)
                     }
     stage("complete")
     return values, result
-
-
-@lru_cache(maxsize=8)
-def _checkpoint_digest(path, mtime_ns):
-    with path.open("rb") as stream:
-        digest = hashlib.sha256()
-        for chunk in iter(lambda: stream.read(2**20), b""):
-            digest.update(chunk)
-        return digest.hexdigest()
 
 
 def _source_revision():
@@ -887,6 +883,14 @@ def main(argv=None):
     Return nonzero on absent XPU, exceptions, nonfinite outputs or failed checks.
     """
     args = build_parser().parse_args(argv)
+    # Resolve defaults independently for each precision, preserving explicit
+    # tolerances and finite-difference step sizes supplied on the command line.
+    fp64_args = None
+    if args.fp64_reference and args.dtype == "float32":
+        fp64_args = copy.copy(args)
+        fp64_args.dtype = "float64"
+        fp64_args.geometry_workloads = ()
+        _resolve_tolerances(fp64_args)
     _resolve_tolerances(args)
     report = {
         "passed": False,
@@ -903,6 +907,7 @@ def main(argv=None):
                 "ase",
                 "e3nn",
                 "triton",
+                "triton-xpu",
                 "pytorch-triton-xpu",
                 "onednn",
                 "intel-sycl-rt",
@@ -1030,18 +1035,7 @@ def main(argv=None):
             case["cpu_vs_xpu"] = compare_predictions(
                 reference, candidate, len(atoms), tolerances
             )
-            case["passed"] = all(
-                (
-                    case["cpu_vs_xpu"]["passed"],
-                    case["cpu"]["finite_difference"]["passed"],
-                    case["xpu_unmerged"]["finite_difference"]["passed"],
-                )
-            )
-            if stress:
-                case["passed"] &= (
-                    case["cpu"]["stress_finite_difference"]["passed"]
-                    and case["xpu_unmerged"]["stress_finite_difference"]["passed"]
-                )
+            case["passed"] = case["cpu_vs_xpu"]["passed"]
             if args.compare_merged:
                 merged, case["xpu_merged"] = run_case(
                     args, atoms, task, device, True, stress, progress
@@ -1056,22 +1050,8 @@ def main(argv=None):
                 case["passed"] &= (
                     case["cpu_vs_merged"]["passed"]
                     and case["unmerged_vs_merged"]["passed"]
-                    and case["xpu_merged"]["finite_difference"]["passed"]
                 )
-                if stress:
-                    case["passed"] &= case["xpu_merged"]["stress_finite_difference"][
-                        "passed"
-                    ]
-            for key in ("cpu", "xpu_unmerged", "xpu_merged"):
-                for check in ("execution", "hvp_finite_difference"):
-                    if check in case.get(key, {}):
-                        case["passed"] &= case[key][check]["passed"]
-            if args.fp64_reference and args.dtype == "float32":
-                fp64_args = copy.copy(args)
-                fp64_args.dtype = "float64"
-                fp64_args.fd_step = fp64_args.fd_tolerance = None
-                fp64_args.stress_fd_step = fp64_args.stress_fd_tolerance = None
-                fp64_args.geometry_workloads = ()
+            if fp64_args is not None:
                 reference64, case["cpu_fp64"] = run_case(
                     fp64_args, atoms, task, torch.device("cpu"), False, stress, progress
                 )
@@ -1103,6 +1083,21 @@ def main(argv=None):
                         )
                         measured["cpu_comparison"] = parity
                         case["passed"] &= parity["passed"]
+            checks = ["finite_difference", "execution"]
+            if stress:
+                checks.append("stress_finite_difference")
+            if args.hvp:
+                checks.append("hvp_finite_difference")
+            for mode in ("cpu", "xpu_unmerged", "xpu_merged", "cpu_fp64"):
+                if mode not in case:
+                    continue
+                case["passed"] &= all(case[mode][check]["passed"] for check in checks)
+                digest = case[mode].get("checkpoint_sha256")
+                if (
+                    digest is not None
+                    and report.setdefault("checkpoint_sha256", digest) != digest
+                ):
+                    raise ValueError(f"{name} {mode} used a different checkpoint")
             passed &= case["passed"]
         if not args.probe_only and not report["cases"]:
             raise ValueError("No structures evaluated")

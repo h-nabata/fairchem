@@ -5,7 +5,13 @@ on:
   pull_request:
     branches: [intel-xpu-fp32, main]
     paths:
-      - "src/fairchem/core/**"
+      - "main.py"
+      - "src/fairchem/**"
+      - "src/xeuma/**"
+      - "benchmarks/xeuma/**"
+      - "tests/core/**/test_xeuma*.py"
+      - "tests/core/models/uma/test_cpu_fp32_wigner.py"
+      - "tests/core/models/uma/test_xpu_wigner_fma.py"
       - "tests/core/calculate/test_requested_properties.py"
       - "tests/core/components/test_batch_server_interop.py"
       - "tests/core/datasets/test_atomic_data_interop.py"
@@ -36,6 +42,7 @@ jobs:
           python-version: "3.12"
       - name: Install CPU PyTorch and portable runtime dependencies
         run: |
+          python -m compileall -q main.py src/fairchem
           python -m pip install uv
           uv pip install --system --index-url https://download.pytorch.org/whl/cpu 'torch==2.15.0+cpu'
           python - <<'PYDEPS' > "$RUNNER_TEMP/fairchem-cpu-deps.txt"
@@ -45,7 +52,7 @@ jobs:
           for requirement in project["dependencies"]:
               if not requirement.startswith(("torch==", "triton-xpu")):
                   print(requirement)
-          print(*project["optional-dependencies"]["ray"], "pytest", "syrupy", "pymatgen", "pyarrow", sep="\n")
+          print(*project["optional-dependencies"]["ray"], "pytest", "syrupy", "pymatgen", "pyarrow", "scikit-learn", sep="\n")
           PYDEPS
           uv pip install --system -r "$RUNNER_TEMP/fairchem-cpu-deps.txt"
       - name: Run portable regression tests
@@ -53,11 +60,70 @@ jobs:
           python -m pytest -q tests/core/calculate/test_requested_properties.py \
             tests/core/components/test_batch_server_interop.py \
             tests/core/datasets/test_atomic_data_interop.py \
-            tests/core/scripts/test_benchmark_xpu_batch.py
+            tests/core/scripts/test_benchmark_xpu_batch.py \
+            tests/core/calculate/test_xeuma*.py \
+            tests/core/models/uma/test_xeuma*.py \
+            tests/core/scripts/test_xeuma*.py \
+            tests/core/models/uma/test_cpu_fp32_wigner.py \
+            tests/core/graph/test_xeuma_graph_sync.py
       - name: Exercise real Gloo process groups and a local Ray Serve deployment
         run: |
           python -m pytest -q tests/core/common/test_distributed_subgroup_audit.py \
             tests/core/components/test_batch_server_live_cpu.py
+      - name: Exercise portable scientific and sampling regressions
+        run: |
+          python -m pytest -q \
+            tests/core/modules/test_loss.py \
+            tests/core/common/test_slurm_rendezvous.py \
+            tests/core/datasets/test_sampler_metadata_audit.py \
+            tests/core/calculate/test_resolve_checkpoint.py \
+            tests/core/calculate/test_xpu_pretrained.py \
+            tests/core/calculate/test_ase_interop_jobs.py::test_cached_result_revalidates_charge_and_spin_types \
+            tests/core/calculate/test_ase_interop_jobs.py::test_multiplicity_reaches_uma_without_stale_aliases \
+            tests/core/calculate/test_ase_interop_jobs.py::test_omol_defaults_do_not_conflict_with_subsequent_triplet \
+            tests/core/calculate/test_ase_interop_jobs.py::test_validation_owns_nested_info_on_ase_subclasses \
+            tests/core/calculate/test_nitro_wrappers_interop.py::test_atomic_data_accepts_owned_cpu_tensor_metadata \
+            tests/core/calculate/test_nitro_wrappers_interop.py::test_nonperiodic_external_graph_completes_only_owned_cell \
+            tests/core/units/mlip_unit/test_predict_interoperability.py::test_remote_validation_rechecks_mutations_and_owns_returned_metadata \
+            tests/core/units/mlip_unit/test_predict_interoperability.py::test_remote_ase_defaults_are_reused_for_changed_geometry \
+            tests/core/components/test_md_runner.py \
+            tests/core/graph/test_geometry.py \
+            tests/core/graph/test_periodic_topology_regressions.py \
+            tests/core/units/mlip_unit/test_inference_runtime.py::test_conservative_predictor_is_invariant_to_large_lattice_image \
+            tests/core/models/uma/test_precision_contracts.py \
+            tests/core/models/uma/nn/test_series_a_radial.py \
+            tests/core/scripts/test_validate_xpu.py::test_fp64_reference_derivative_failure_fails_validation \
+            tests/core/scripts/test_create_finetune_dataset.py::test_mixed_labels_match_requested_finetune_tasks \
+            tests/core/models/uma/test_moe_routing_memory.py::test_single_system_mole_counts_local_and_padding_edges_from_shape \
+            tests/core/models/uma/test_moe_routing_memory.py::test_grouped_mole_only_skips_padding_for_aligned_weights \
+            tests/core/models/uma/test_moe_routing_memory.py::test_uniform_mole_layout_reads_live_inference_inputs_and_weights \
+            tests/core/regression_suite/test_measurement_integrity.py \
+            tests/core/regression_suite/test_xe_acceptance.py::test_spin_multiplicity_alias_preserves_case_identity \
+            tests/core/units/mlip_unit/test_hessian_predict.py::test_periodic_hessian_vs_numerical_cpu \
+            tests/core/units/mlip_unit/test_task_label_masks.py \
+            tests/core/units/mlip_unit/test_finetune_properties.py \
+            tests/core/units/mlip_unit/test_mlip_unit.py::test_full_train_eval_from_cli_aselmdb \
+            tests/core/units/mlip_unit/test_mlip_unit.py::test_full_conserving_mole_eval_from_cli
+      - name: Verify quintic radial lookup and conservative derivatives
+        run: |
+          python -m pytest -c packages/fairchem-core/pyproject.toml \
+            tests/core/models/uma/nn/test_quintic_radial.py \
+            tests/core/models/uma/nn/test_xpu_quintic_radial.py \
+            tests/core/units/mlip_unit/test_quintic_radial_settings.py \
+            tests/core/units/mlip_unit/test_quintic_radial_predict.py \
+            tests/core/scripts/test_benchmark_quintic_radial.py
+      - name: Exercise Intel Triton radial and Wigner kernels in the CPU interpreter
+        env:
+          TRITON_INTERPRET: "1"
+        run: |
+          uv pip install --system pyelftools
+          uv pip install --target "$RUNNER_TEMP/quintic-triton" --no-deps \
+            --index-url https://download.pytorch.org/whl/xpu 'triton-xpu>=3.9,<3.10.dev0'
+          export PYTHONPATH="$RUNNER_TEMP/quintic-triton:$PYTHONPATH"
+          python -c 'import triton.language.extra.intel.libdevice'
+          python -m pytest -c packages/fairchem-core/pyproject.toml \
+            tests/core/models/uma/nn/test_xpu_quintic_radial.py::test_raw_triton_interpreter \
+            tests/core/models/uma/test_xpu_wigner_fma.py::test_raw_wigner_interpreter
 
   two-b70:
     if: github.repository == 'h-nabata/fairchem' && github.ref == 'refs/heads/intel-xpu-fp32' && vars.XE_B70_CI == 'true'
@@ -88,14 +154,28 @@ jobs:
       - name: Verify cross-device kernels, derivatives and cross-stream replay
         run: |
           python -m pytest -q --junitxml=results/kernels.xml \
+            'tests/core/models/uma/test_precision_contracts.py::test_balanced_channels_are_invariant_to_replicating_a_cell[charge-xpu]' \
+            'tests/core/models/uma/test_precision_contracts.py::test_balanced_channels_are_invariant_to_replicating_a_cell[spin-xpu]' \
+            'tests/core/models/uma/test_precision_contracts.py::test_balanced_channels_are_invariant_to_replicating_a_cell[both-xpu]' \
+            'tests/core/models/uma/test_precision_contracts.py::test_balanced_channels_are_invariant_to_replicating_a_cell[overlap-xpu]' \
+            'tests/core/graph/test_periodic_topology_regressions.py::test_external_stress_batch_matches_independent_virials_and_training_gradients[xpu-fp32]' \
+            'tests/core/graph/test_periodic_topology_regressions.py::test_external_stress_batch_matches_independent_virials_and_training_gradients[xpu-fp64]' \
+            'tests/core/graph/test_periodic_topology_regressions.py::test_short_periodic_bond_with_large_common_origin[xpu-external]' \
+            'tests/core/graph/test_periodic_topology_regressions.py::test_short_periodic_bond_with_large_common_origin[xpu-otf]' \
+            'tests/core/graph/test_periodic_topology_regressions.py::test_short_periodic_bond_with_large_common_origin[xpu-cached]' \
             tests/core/models/uma/test_xpu_kernel_device_scope.py::test_native_xpu1_kernels_with_xpu0_current \
             tests/core/models/uma/test_xpu_radial_kernels.py::test_actual_xpu_forward_force_and_hvp \
+            tests/core/models/uma/test_moe_routing_memory.py::test_compiled_xpu_mole_preserves_routing_when_row_counts_change \
             tests/core/models/uma/test_portable_fused_backend.py::test_xpu_csr_cache_cross_stream_reuse \
             tests/core/units/mlip_unit/test_inference_runtime.py::test_xpu_numeric_graph_values_gradients_and_two_submission_streams
+          python -m pytest -q --junitxml=results/mole.xml \
+            tests/core/models/uma/test_moe_routing_memory.py::test_grouped_mole_only_skips_padding_for_aligned_weights -k xpu
           python - <<'PY'
           import xml.etree.ElementTree as ET
           cases = ET.parse("results/kernels.xml").findall(".//testcase")
-          assert len(cases) >= 7 and all(c.find("skipped") is None for c in cases)
+          assert len(cases) >= 14 and all(c.find("skipped") is None for c in cases)
+          mole = ET.parse("results/mole.xml").findall(".//testcase")
+          assert mole and all(c.find("skipped") is None for c in mole)
           PY
       - name: Compare FP32, FP64, graph replay and compiled blocks with CPU
         run: |
@@ -110,6 +190,19 @@ jobs:
               --compare-merged "${options[@]}" --case periodic --neighbor-skin 0.5 \
               --geometry-workloads subskin rebuild strain --output "results/$mode.json"
           done
+      - name: Compare direct and quintic UMA-S inference on B70
+        run: |
+          python -m pytest -q --junitxml=results/quintic-kernels.xml \
+            tests/core/models/uma/nn/test_xpu_quintic_radial.py::test_native_launches_and_hvp \
+            tests/core/units/mlip_unit/test_quintic_radial_predict.py -k 'native_launches or xpu'
+          python - <<'PY'
+          import xml.etree.ElementTree as ET
+          cases = ET.parse("results/quintic-kernels.xml").findall(".//testcase")
+          assert len(cases) >= 3 and all(c.find("skipped") is None for c in cases)
+          PY
+          python -m fairchem.core.scripts.benchmark_quintic_radial \
+            --checkpoint "$MODEL" --device xpu:0 --intervals 1024 \
+            --warmup 5 --steps 50 --stress --output results/quintic-md.json
       - name: Compare Xe profiles with the pinned physical reference
         if: vars.XE_B70_BASELINE != ''
         env:

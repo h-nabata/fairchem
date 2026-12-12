@@ -177,12 +177,15 @@ class GateActivation(torch.nn.Module):
             num_edges, self.lmax, self.num_channels
         )
         m0 = input_blocks[0].view(num_edges, self.lmax + 1, self.num_channels)
+        # A single split avoids two full zero-filled slice adjoints.
+        scalar, vectors = m0.split((1, self.lmax), dim=1)
         output_blocks = [
-            torch.cat((self.scalar_act(m0[:, :1]), m0[:, 1:] * gates), dim=1).flatten(1)
+            torch.cat((self.scalar_act(scalar), vectors * gates), dim=1).flatten(1)
         ]
         for m, input_block in enumerate(input_blocks[1:], start=1):
             block = input_block.view(num_edges, 2, self.lmax - m + 1, self.num_channels)
-            output_blocks.append((block * gates[:, None, m - 1 :]).flatten(1))
+            gate = gates if m == 1 else gates.narrow(1, m - 1, self.lmax - m + 1)
+            output_blocks.append((block * gate.unsqueeze(1)).flatten(1))
         return tuple(output_blocks)
 
 

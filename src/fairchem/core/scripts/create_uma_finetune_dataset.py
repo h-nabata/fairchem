@@ -54,7 +54,10 @@ def create_yaml(
         # write_ase_db stores from atoms.info; read them back in from_ase.
         if dataset_name == UMATask.OMOL.value:
             for split in ("train_dataset", "val_dataset"):
-                template[split]["a2g_args"] = {"r_data_keys": ["spin", "charge"]}
+                template[split].setdefault("a2g_args", {})["r_data_keys"] = [
+                    "spin",
+                    "charge",
+                ]
         os.makedirs(output_dir / DATA_YAML_DIR, exist_ok=True)
         with open(
             output_dir / REGRESSION_LABEL_TO_TASK_YAML[regression_tasks], "w"
@@ -129,17 +132,30 @@ if __name__ == "__main__":
         args.output_dir
     ).exists(), f"{args.output_dir} can't already exist, please choose a different dir"
 
+    required_properties = {
+        "e": ("energy",),
+        "ef": ("energy", "forces"),
+        "efs": ("energy", "forces", "stress"),
+    }[args.regression_tasks]
+
     # Launch processing for training data
     train_path = args.output_dir / "train"
-    launch_processing(args.train_dir, train_path, args.num_workers)
-    force_rms, linref_coeff = compute_normalizer_and_linear_reference(
-        train_path, args.num_workers
+    launch_processing(
+        args.train_dir,
+        train_path,
+        args.num_workers,
+        required_properties=required_properties,
     )
-    # don't use force rms if doing energy only training
-    if args.regression_tasks == "e":
-        force_rms = 1.0
+    force_rms, linref_coeff = compute_normalizer_and_linear_reference(
+        train_path, args.num_workers, use_forces="forces" in required_properties
+    )
     val_path = args.output_dir / "val"
-    launch_processing(args.val_dir, val_path, args.num_workers)
+    launch_processing(
+        args.val_dir,
+        val_path,
+        args.num_workers,
+        required_properties=required_properties,
+    )
 
     create_yaml(
         train_path=str(train_path),

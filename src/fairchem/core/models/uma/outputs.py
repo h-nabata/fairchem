@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Literal
 import torch
 
 from fairchem.core.common import gp_utils
+from fairchem.core.graph.compute import EdgeVirial
 from fairchem.core.models.uma.nn.approximate_ops import (
     compensated_node_sum,
     compensated_reduction_enabled,
@@ -72,6 +73,8 @@ def _energy_gradients(
     energy: torch.Tensor,
     inputs: tuple[torch.Tensor, ...],
     create_graph: bool,
+    *,
+    retain_graph: bool = False,
 ) -> tuple[torch.Tensor, ...]:
     """
     Differentiate energy, including constant/unused coordinate components.
@@ -80,7 +83,11 @@ def _energy_gradients(
         raise ValueError("Derivative inputs must have requires_grad=True")
     if energy.requires_grad:
         gradients = torch.autograd.grad(
-            energy.sum(), inputs, create_graph=create_graph, allow_unused=True
+            energy.sum(),
+            inputs,
+            create_graph=create_graph,
+            retain_graph=retain_graph or create_graph,
+            allow_unused=True,
         )
     else:
         gradients = (None,) * len(inputs)
@@ -228,6 +235,8 @@ def compute_forces(
     energy_part: torch.Tensor,
     pos: torch.Tensor,
     training: bool = True,
+    *,
+    retain_graph: bool = False,
 ) -> torch.Tensor:
     """Compute forces as negative gradient of energy with respect to positions.
 
@@ -235,11 +244,14 @@ def compute_forces(
         energy_part: System-level energy before GP reduction, shape [num_systems].
         pos: Atomic positions, shape [N, 3].
         training: Whether to create graph for higher-order gradients.
+        retain_graph: Keep the shared backbone graph for another head.
 
     Returns:
         Forces tensor of shape [N, 3].
     """
-    (grad,) = _energy_gradients(energy_part, (pos,), create_graph=training)
+    (grad,) = _energy_gradients(
+        energy_part, (pos,), create_graph=training, retain_graph=retain_graph
+    )
     forces = torch.neg(grad)
 
     if gp_utils.initialized():
@@ -248,12 +260,63 @@ def compute_forces(
     return forces
 
 
+def _virial_products(gradient, coordinates, batch, num_systems):
+    """Sum FP64 outer products without constructing a [N,3,3] array."""
+    g, r = gradient.double(), coordinates.double()
+    if num_systems == 1:
+        return torch.stack(
+            [(col[:, None] * r).sum(0) for col in g.unbind(1)]
+        ).unsqueeze(0)
+    return torch.stack(
+        [
+            r.new_zeros(num_systems, 3).index_add_(0, batch, col[:, None] * r)
+            for col in g.unbind(1)
+        ],
+        dim=1,
+    )
+
+
+def _edge_virial_gradients(energy, pos, cell, batch, edges, training, retain_graph):
+    # A homogeneous strain sends each real edge d to d @ (I + epsilon).
+    # The strain derivative is the sum of outer products of d and dE/dd.
+    # The edge adjoints are already traversed during the force backward.
+    if edges.risk is None:
+        grad_pos, grad_edge = _energy_gradients(
+            energy, (pos, edges.vectors), training, retain_graph=retain_graph
+        )
+        virial = _virial_products(grad_edge, edges.vectors, edges.systems, len(cell))
+    else:
+        grad_pos, grad_cell, grad_edge = _energy_gradients(
+            energy, (pos, cell, edges.vectors), training, retain_graph=retain_graph
+        )
+        # Select before products. A drifting trajectory can have overflowing or
+        # cancelling coordinate moments that must never enter the batched sum.
+        edge_ids = edges.risk[edges.systems].nonzero().flatten()
+        atom_ids = (~edges.risk[batch]).nonzero().flatten()
+        virial = _virial_products(
+            torch.cat((grad_edge[edge_ids], grad_pos[atom_ids])),
+            torch.cat((edges.vectors[edge_ids], pos[atom_ids])),
+            torch.cat((edges.systems[edge_ids], batch[atom_ids])),
+            len(cell),
+        )
+        compact_cell_grad = grad_cell.masked_fill(edges.risk[:, None, None], 0).double()
+        cell_virial = (cell.double().unsqueeze(3) * compact_cell_grad.unsqueeze(2)).sum(
+            1
+        )
+        # Atomic/edge products above use g.T @ r. Match their orientation here.
+        virial = virial + cell_virial.mT
+    return grad_pos, virial
+
+
 def compute_forces_and_stress(
     energy_part: torch.Tensor,
     pos: torch.Tensor,
     cell: torch.Tensor,
     batch: torch.Tensor,
     training: bool = True,
+    *,
+    retain_graph: bool = False,
+    edge_strain: torch.Tensor | EdgeVirial | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Compute forces and stress from energy using autograd.
 
@@ -273,6 +336,9 @@ def compute_forces_and_stress(
         cell: Unit cell vectors, shape [num_systems, 3, 3].
         batch: Batch indices mapping each node to its system, shape [N].
         training: Whether to create graph for higher-order gradients.
+        retain_graph: Keep the shared backbone graph for another head.
+        edge_strain: Real-edge derivative inputs or explicit zero strain, when
+            absolute-coordinate virials would cancel.
 
     Returns:
         A tuple of (forces, stress) where:
@@ -294,7 +360,29 @@ def compute_forces_and_stress(
             f"Stress requires a finite, nonzero cell volume for systems {invalid}"
         )
 
-    grads = _energy_gradients(energy_part, (pos, cell), create_graph=training)
+    if isinstance(edge_strain, EdgeVirial):
+        grad_pos, virial = _edge_virial_gradients(
+            energy_part, pos, cell, batch, edge_strain, training, retain_graph
+        )
+        stress = (virial + virial.mT) * 0.5 / volume[:, None, None]
+        return -grad_pos, stress.reshape(-1, 9)
+
+    if edge_strain is not None:
+        grad_pos, grad_strain = _energy_gradients(
+            energy_part,
+            (pos, edge_strain),
+            create_graph=training,
+            retain_graph=retain_graph,
+        )
+        if gp_utils.initialized():
+            grad_pos = gp_utils.reduce_from_model_parallel_region(grad_pos)
+            grad_strain = gp_utils.reduce_from_model_parallel_region(grad_strain)
+        virial = (grad_strain + grad_strain.mT) * 0.5
+        return -grad_pos, (virial / volume[:, None, None]).reshape(-1, 9)
+
+    grads = _energy_gradients(
+        energy_part, (pos, cell), create_graph=training, retain_graph=retain_graph
+    )
     num_systems = cell.shape[0]
 
     # The strict virial needs FP64 products as well as an FP64 sum: large
@@ -303,21 +391,7 @@ def compute_forces_and_stress(
         per_atom = grads[0].unsqueeze(2) * pos.unsqueeze(1)
         pos_virial, _ = reduce_node_to_system(per_atom, batch, num_systems)
     else:
-        g, r = grads[0].double(), pos.double()
-        if num_systems == 1:
-            pos_virial = torch.stack(
-                [(col[:, None] * r).sum(0) for col in g.unbind(1)]
-            ).unsqueeze(0)
-        else:
-            # Limit temporaries to three components per atom, even for large
-            # batches. Communicate the completed virial only once per GP rank.
-            pos_virial = torch.stack(
-                [
-                    r.new_zeros(num_systems, 3).index_add_(0, batch, col[:, None] * r)
-                    for col in g.unbind(1)
-                ],
-                dim=1,
-            )
+        pos_virial = _virial_products(grads[0], pos, batch, num_systems)
         if gp_utils.initialized():
             pos_virial = gp_utils.reduce_from_model_parallel_region(pos_virial)
 
@@ -344,6 +418,8 @@ def compute_hessian_vmap(
     pos: torch.Tensor,
     create_graph: bool,
     chunk_size: int | None = 64,
+    *,
+    retain_graph: bool = False,
 ) -> torch.Tensor:
     """
     Compute Hessian rows in bounded vectorized blocks.
@@ -390,7 +466,7 @@ def compute_hessian_vmap(
                 negative_forces,
                 pos,
                 grad_outputs=vec,
-                retain_graph=create_graph or stop < n_dof,
+                retain_graph=retain_graph or create_graph or stop < n_dof,
                 create_graph=create_graph,
                 allow_unused=True,
             )[0]
@@ -416,6 +492,8 @@ def compute_hessian_loop(
     forces_flat: torch.Tensor,
     pos: torch.Tensor,
     create_graph: bool,
+    *,
+    retain_graph: bool = False,
 ) -> torch.Tensor:
     """Compute Hessian using a loop over force components.
 
@@ -426,6 +504,7 @@ def compute_hessian_loop(
         forces_flat: Flattened forces tensor, shape [N*3].
         pos: Atomic positions, shape [N, 3].
         create_graph: Whether to create graph for third-order derivatives.
+        retain_graph: Keep the shared backbone graph for another head.
 
     Returns:
         Hessian matrix of shape [N*3, N*3].
@@ -445,7 +524,7 @@ def compute_hessian_loop(
         gradient = torch.autograd.grad(
             -forces_flat[i],
             pos,
-            retain_graph=create_graph or i < n_forces - 1,
+            retain_graph=retain_graph or create_graph or i < n_forces - 1,
             create_graph=create_graph,
             allow_unused=True,
         )[0]
@@ -464,6 +543,8 @@ def compute_hessian(
     vmap: bool = True,
     training: bool = False,
     chunk_size: int | None = 64,
+    *,
+    retain_graph: bool = False,
 ) -> torch.Tensor:
     """Compute Hessian matrix as second derivative of energy w.r.t. positions.
 
@@ -476,6 +557,7 @@ def compute_hessian(
         vmap: Whether to use vectorized mapping (faster but higher memory).
         training: Whether to create graph for third-order derivatives.
         chunk_size: Maximum vmap rows per backward block. None selects all rows.
+        retain_graph: Keep the shared backbone graph for another head.
 
     Returns:
         Hessian matrix of shape [1, N*3, N*3] (batch dim always 1 since
@@ -495,10 +577,16 @@ def compute_hessian(
 
     if vmap:
         hessian = compute_hessian_vmap(
-            forces_flat, pos, create_graph=training, chunk_size=chunk_size
+            forces_flat,
+            pos,
+            create_graph=training,
+            chunk_size=chunk_size,
+            retain_graph=retain_graph,
         )
     else:
-        hessian = compute_hessian_loop(forces_flat, pos, create_graph=training)
+        hessian = compute_hessian_loop(
+            forces_flat, pos, create_graph=training, retain_graph=retain_graph
+        )
 
     return hessian.unsqueeze(0)
 

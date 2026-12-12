@@ -27,6 +27,79 @@ from fairchem.core.graph.portable_search import integer_cartesian_table, source_
 from fairchem.core.graph.radius_graph_pbc import radius_graph_pbc_v2
 
 
+@pytest.fixture(
+    params=[
+        "cpu",
+        pytest.param(
+            "xpu",
+            marks=pytest.mark.skipif(
+                not torch.xpu.is_available(), reason="requires Intel XPU"
+            ),
+        ),
+    ]
+)
+def cloud_device(request):
+    return request.param
+
+
+def test_source_cloud_keeps_ragged_atom_image_order(cloud_device):
+    device = cloud_device
+    positions = torch.arange(9, dtype=torch.float32, device=device).reshape(3, 3)
+    offsets = torch.arange(18, dtype=torch.float32, device=device).reshape(6, 3)
+    sources, images, cloud = source_cloud(
+        positions,
+        None,
+        None,
+        offsets,
+        None,
+        torch.tensor([2, 1, 3], device=device),
+        torch.tensor([2, 0, 1], dtype=torch.int32, device=device),
+    )
+    expected_sources = torch.tensor([0, 0, 1, 1, 2, 2, 2], device=device)
+    expected_images = torch.tensor([0, 1, 0, 1, 3, 4, 5], device=device)
+    torch.testing.assert_close(sources, expected_sources, atol=0, rtol=0)
+    torch.testing.assert_close(images, expected_images, atol=0, rtol=0)
+    torch.testing.assert_close(
+        cloud, positions[expected_sources] + offsets[expected_images], atol=0, rtol=0
+    )
+
+
+@pytest.mark.parametrize("n,count", [(3, 5), (0, 3), (2, 0)])
+def test_single_source_cloud_matches_gathered_coordinates_and_gradients(
+    n, count, cloud_device
+):
+    device = cloud_device
+    # Strided positions and higher-precision offsets also exercise promotion.
+    positions = torch.arange(6 * n, dtype=torch.float32, device=device).reshape(n, 6)[
+        :, ::2
+    ]
+    offsets = torch.arange(3 * count, dtype=torch.float64, device=device).reshape(
+        count, 3
+    )
+    inputs = (positions.requires_grad_(), offsets.requires_grad_())
+    sources, images, cloud = source_cloud(
+        positions,
+        None,
+        None,
+        offsets,
+        None,
+        torch.tensor([count], device=device),
+        torch.tensor([n], device=device),
+    )
+    expected_sources = torch.tensor(
+        [i for i in range(n) for _ in range(count)], dtype=torch.long, device=device
+    )
+    expected_images = torch.arange(count, device=device).repeat(n)
+    expected = positions[expected_sources] + offsets[expected_images]
+    torch.testing.assert_close(sources, expected_sources)
+    torch.testing.assert_close(images, expected_images)
+    torch.testing.assert_close(cloud, expected)
+    torch.testing.assert_close(
+        torch.autograd.grad(cloud.square().sum(), inputs),
+        torch.autograd.grad(expected.square().sum(), inputs),
+    )
+
+
 def _data(atoms):
     return atomicdata_list_to_batch(
         [AtomicData.from_ase(a, task_name="omol") for a in atoms]
@@ -428,3 +501,34 @@ def test_integer_and_neighbor_cache_cross_xpu_streams():
     torch.xpu.synchronize(device)
     torch.testing.assert_close(read_table, table)
     assert _tuples(actual) == _tuples(expected)
+
+
+@pytest.mark.parametrize("n,images", [(1215, 27), (2, 32771)])
+def test_pruned_source_cloud_across_tile_boundaries(cloud_device, n, images):
+    device = cloud_device
+    positions = torch.zeros(n, 3, device=device, requires_grad=True)
+    offsets = torch.zeros(images, 3, device=device)
+    # Retain only the first and last periodic image, including the tail tile.
+    offsets[1:-1, 0] = 10
+    offsets.requires_grad_()
+    src, img, coordinates = source_cloud(
+        positions,
+        positions[:1],
+        torch.zeros(1, device=device, dtype=torch.long),
+        offsets,
+        None,
+        torch.tensor([images], device=device),
+        torch.tensor([n], device=device),
+        prune=1.0,
+    )
+    torch.testing.assert_close(src, torch.arange(n, device=device).repeat_interleave(2))
+    torch.testing.assert_close(
+        img, torch.tensor([0, images - 1], device=device).repeat(n)
+    )
+    grad_pos, grad_offsets = torch.autograd.grad(
+        coordinates.sum(), (positions, offsets)
+    )
+    torch.testing.assert_close(grad_pos, torch.full_like(positions, 2))
+    expected = torch.zeros_like(offsets)
+    expected[[0, -1]] = n
+    torch.testing.assert_close(grad_offsets, expected)

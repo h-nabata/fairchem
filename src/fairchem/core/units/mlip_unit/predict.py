@@ -36,6 +36,7 @@ from torch.distributed.elastic.utils.distributed import get_free_port
 from torchtnt.framework import PredictUnit, State
 
 from fairchem.core.common import gp_utils
+from fairchem.core.common._exception_frames import clear_exception_tracebacks
 from fairchem.core.common._model_state import MODEL_STATE_LOCK
 from fairchem.core.common.distutils import (
     CURRENT_DEVICE_TYPE_STR,
@@ -58,6 +59,11 @@ from fairchem.core.models.uma.nn.execution_backends import (
     maybe_update_settings_backend,
 )
 from fairchem.core.units.mlip_unit import InferenceSettings
+from fairchem.core.units.mlip_unit._prediction_outputs import (
+    AUXILIARY_LEVELS,
+    collate_task_outputs,
+    energy_auxiliary_fields,
+)
 from fairchem.core.units.mlip_unit.api.inference import (
     NITRO_CHECKPOINT,
     NITRO_MODEL_ID,
@@ -101,13 +107,6 @@ if TYPE_CHECKING:
 
 ray_installed = find_spec("ray") is not None
 
-_AUXILIARY_LEVELS = {
-    "forces": "atom",
-    "stress": "system",
-    "hessian": "system",
-    "hessian_vector_product": "atom",
-    "embeddings": "atom",
-}
 _NITRO_PROPERTIES = frozenset({"energy", "forces", "stress"})
 
 _PREDICTOR_STATES = weakref.WeakKeyDictionary()
@@ -259,126 +258,19 @@ def collate_predictions(predict_fn):
         predict_unit, data: AtomicData, undo_element_references: bool = True, **kwargs
     ):
         with _serialized_prediction(predict_unit):
-            return _collated_predict(
+            predictions = predict_fn(
                 predict_unit, data, undo_element_references, **kwargs
             )
-
-    def _collated_predict(
-        predict_unit, data: AtomicData, undo_element_references: bool = True, **kwargs
-    ):
-        # Get the full prediction dictionary from the original predict method
-        preds = predict_fn(predict_unit, data, undo_element_references, **kwargs)
-        collated_preds = defaultdict(list)
-        batch_by_device = {}
-        # A homogeneous batch with grouped atom rows already has precisely the
-        # public output order. Keep the original gather path for interleaved
-        # atoms and for heads with multiple tasks providing the same property.
-        whole_batch = False
-        if len(data.dataset) > 1 and len(set(data.dataset)) == 1:
-            tasks = predict_unit.dataset_to_tasks.get(data.dataset[0], ())
-            properties = [task.property for task in tasks]
-            indices = data.batch
-            whole_batch = len(properties) == len(set(properties)) and bool(
-                (indices[1:] >= indices[:-1]).all()
-                & (indices >= 0).all()
-                & (indices < len(data.dataset)).all()
+            requested = kwargs.get("requested_properties")
+            if requested is None:
+                requested = getattr(
+                    getattr(predict_unit, "inference_settings", None),
+                    "requested_properties",
+                    None,
+                )
+            return collate_task_outputs(
+                data, predict_unit.dataset_to_tasks, predictions, requested
             )
-        datasets = data.dataset[:1] if whole_batch else data.dataset
-        provided = [set() for _ in datasets]
-
-        def validate_output(name, value, level):
-            if not torch.is_tensor(value) or value.ndim == 0:
-                raise ValueError(
-                    f"Prediction {name!r} must be a tensor with a {level} dimension"
-                )
-            expected = len(data.dataset) if level == "system" else data.batch.numel()
-            if value.shape[0] != expected:
-                raise ValueError(
-                    f"Prediction {name!r} has {value.shape[0]} {level} rows; expected {expected}"
-                )
-
-        for i, dataset in enumerate(datasets):
-            if dataset not in predict_unit.dataset_to_tasks:
-                raise ValueError(
-                    f"Unknown prediction dataset {dataset!r} at system {i}"
-                )
-            for task in predict_unit.dataset_to_tasks[dataset]:
-                if task.name not in preds:
-                    continue
-                prediction = preds[task.name]
-                validate_output(task.name, prediction, task.level)
-                provided[i].add(task.property)
-                if whole_batch and task.level in {"atom", "system"}:
-                    collated_preds[task.property].append(prediction)
-                elif task.level == "system":
-                    collated_preds[task.property].append(prediction[i].unsqueeze(0))
-                elif task.level == "atom":
-                    if len(data.dataset) == 1:
-                        # A valid single-system batch already has the required
-                        # atom order. Boolean indexing would copy it and can
-                        # require a device synchronization for the output size.
-                        collated_preds[task.property].append(prediction)
-                    else:
-                        # Prediction no longer moves the caller's batch in place.
-                        # Share one index transfer across properties on a device.
-                        if prediction.device not in batch_by_device:
-                            batch_by_device[prediction.device] = data.batch.to(
-                                prediction.device
-                            )
-                        batch = batch_by_device[prediction.device]
-                        collated_preds[task.property].append(prediction[batch == i])
-                else:
-                    raise RuntimeError(
-                        f"Unrecognized task level={task.level} found in data batch at position {i}"
-                    )
-
-            # Requested derivatives/embeddings need not be learned checkpoint
-            # tasks. Their energy task supplies the head prefix and dataset.
-            task_properties = {
-                task.property for task in predict_unit.dataset_to_tasks[dataset]
-            }
-            for task in predict_unit.dataset_to_tasks[dataset]:
-                if task.property != "energy":
-                    continue
-                for prop, level in _AUXILIARY_LEVELS.items():
-                    name = task.name.removesuffix("energy") + prop
-                    if prop in task_properties or name not in preds:
-                        continue
-                    value = preds[name]
-                    validate_output(name, value, level)
-                    provided[i].add(prop)
-                    if level == "system" and not whole_batch:
-                        value = value[i].unsqueeze(0)
-                    elif level == "atom" and len(datasets) > 1:
-                        if value.device not in batch_by_device:
-                            batch_by_device[value.device] = data.batch.to(value.device)
-                        value = value[batch_by_device[value.device] == i]
-                    collated_preds[prop].append(value)
-
-        requested = kwargs.get("requested_properties")
-        if requested is None:
-            requested = getattr(
-                getattr(predict_unit, "inference_settings", None),
-                "requested_properties",
-                None,
-            )
-        if requested is not None:
-            for i, properties in enumerate(provided):
-                if missing := set(requested) - properties:
-                    raise ValueError(
-                        f"Requested properties {sorted(missing)} are unavailable for system {i} (dataset={data.dataset[i]!r})"
-                    )
-
-        if whole_batch:
-            # A predictor may reuse its output buffers. Preserve the independent
-            # lifetime formerly provided by concatenation, with one bulk copy.
-            return {prop: values[0].clone() for prop, values in collated_preds.items()}
-        return {
-            prop: values[0]
-            if len(datasets) == 1 and len(values) == 1
-            else torch.cat(values)
-            for prop, values in collated_preds.items()
-        }
 
     return collated_predict
 
@@ -443,23 +335,6 @@ def _prepare_inference_gradients(backbone, data: AtomicData) -> None:
         data["pos"].requires_grad_(True)
     if regress_config.stress and (requested is None or "stress" in requested):
         data["cell"].requires_grad_(True)
-
-
-def _clear_exception_tracebacks(error: Exception) -> None:
-    """Release failed-model frames before allocating a fallback model."""
-    pending = [error]
-    seen = set()
-    while pending:
-        current = pending.pop()
-        if id(current) in seen:
-            continue
-        seen.add(id(current))
-        current.__traceback__ = None
-        pending.extend(
-            cause
-            for cause in (current.__cause__, current.__context__)
-            if cause is not None
-        )
 
 
 _REDUCED_PRECISION_WARNING = (
@@ -604,6 +479,11 @@ class MLIPPredictUnit(PredictUnit[AtomicData], MLIPPredictUnitProtocol):
         # does not alter other predictors.
         self.inference_settings = copy.deepcopy(inference_settings)
         self.inference_settings.__post_init__()
+        if (
+            self.inference_settings.quintic_radial_mode == "fused"
+            and torch.device(device).type != "xpu"
+        ):
+            raise ValueError("Fused quintic radial inference requires an Intel XPU")
         self._inference_model_path = inference_model_path
         self._overrides = copy.deepcopy(overrides)
         self._requested_device = device
@@ -676,7 +556,7 @@ class MLIPPredictUnit(PredictUnit[AtomicData], MLIPPredictUnitProtocol):
                 logging.warning(f"UMA Nitro cannot serve this request: {error}.")
                 # Nitro can reject checkpoint tensors after constructing its
                 # backbone. Release that partial model before building Hydra.
-                _clear_exception_tracebacks(error)
+                clear_exception_tracebacks(error)
                 self.inference_settings.nitro = False
                 self._load_hydra_model(checkpoint)
                 self._log_settings_change(before)
@@ -823,7 +703,7 @@ class MLIPPredictUnit(PredictUnit[AtomicData], MLIPPredictUnitProtocol):
         # intermediates through forward/prepare traceback frames. They must be
         # dropped before the replacement model is allocated, including chained
         # kernel errors. The error messages remain available for the warning.
-        _clear_exception_tracebacks(error)
+        clear_exception_tracebacks(error)
         if self.inference_settings.nitro:
             # The same settings without nitro: multigpu, for the default preset.
             self._fall_back_with(
@@ -1079,6 +959,21 @@ class MLIPPredictUnit(PredictUnit[AtomicData], MLIPPredictUnitProtocol):
         if user is not None and "backbone" in user:
             overrides["backbone"].update(user["backbone"])
 
+        if settings.quintic_radial_mode != "off":
+            from fairchem.core.models.uma.escn_moe import eSCNMDMoeBackbone
+
+            if not issubclass(backbone_cls, eSCNMDMoeBackbone):
+                raise ValueError(
+                    "Quintic radial inference requires a UMA MoLE backbone"
+                )
+            if (
+                overrides["backbone"].get("execution_mode")
+                != ExecutionMode.UMAS_FAST_PORTABLE
+            ):
+                raise ValueError(
+                    "Quintic radial inference requires the umas_fast_portable backend"
+                )
+
         # User overrides take precedence, so validate the effective settings as
         # well; otherwise an override can re-enable a CUDA-only implementation.
         if torch.device(self._requested_device).type == "xpu":
@@ -1237,6 +1132,12 @@ class MLIPPredictUnit(PredictUnit[AtomicData], MLIPPredictUnitProtocol):
             f"Reason: '{consistency_error}'.\n"
             "Use inference_settings='batch' for heterogeneous batched evaluations."
         )
+        if self.inference_settings.quintic_radial_mode != "off":
+            raise ValueError(
+                "Quintic radial inference requires fixed merged composition, task, "
+                "charge and spin within a batch. Use mole_cache_size>0 to reuse "
+                "separately prepared models across homogeneous batches."
+            ) from consistency_error
         if self.inference_settings.series_b.low_rank_fraction is not None:
             raise ValueError(
                 "Series B low-rank weights belong to one merged composition. "
@@ -1318,7 +1219,7 @@ class MLIPPredictUnit(PredictUnit[AtomicData], MLIPPredictUnitProtocol):
         ):
             raise ValueError("requested_properties must contain property names")
         if requested is not None:
-            supported = {"energy", *_AUXILIARY_LEVELS}
+            supported = {"energy", *AUXILIARY_LEVELS}
             supported.update(task.property for task in self.tasks.values())
             if unknown := set(requested) - supported:
                 raise ValueError(f"Unknown requested properties: {sorted(unknown)}")
@@ -1365,6 +1266,7 @@ class MLIPPredictUnit(PredictUnit[AtomicData], MLIPPredictUnitProtocol):
                 tasks=self.tasks,
                 device=self.device,
                 dtype=self.inference_settings.base_precision_dtype,
+                undo_element_references=undo_element_references,
             )
             if single_atom_result is not None:
                 if requested is not None:
@@ -1768,9 +1670,9 @@ class MLIPPredictUnit(PredictUnit[AtomicData], MLIPPredictUnitProtocol):
                 value
             ).all(), f"NaNs/Infs found in prediction for task {task.name}.{prop}"
 
+        requested = data.get("_requested_properties")
         for task in active_tasks:
             task_name = task.name
-            requested = data.get("_requested_properties", None)
             if requested is not None and task.property not in requested:
                 continue
             # A model may omit tasks for datasets outside the current batch.
@@ -1780,7 +1682,7 @@ class MLIPPredictUnit(PredictUnit[AtomicData], MLIPPredictUnitProtocol):
             pred_output[task_name] = (
                 value * task.normalizer.rmsd
                 if getattr(task, "inference_only", False)
-                and task.property in _AUXILIARY_LEVELS.keys() - {"embeddings"}
+                and task.property in AUXILIARY_LEVELS.keys() - {"embeddings"}
                 else task.normalizer.denorm(value)
             )
             check_finite(task, pred_output[task_name], task.property, task.level)
@@ -1788,12 +1690,10 @@ class MLIPPredictUnit(PredictUnit[AtomicData], MLIPPredictUnitProtocol):
                 pred_output[task_name] = task.element_references.undo_refs(
                     data, pred_output[task_name]
                 )
-        requested = data.get("_requested_properties", None)
         for task in active_tasks:
             if task.property != "energy":
                 continue
-            for prop in _AUXILIARY_LEVELS:
-                key = task.name.removesuffix("energy") + prop
+            for key, prop, level in energy_auxiliary_fields(task.name):
                 source = (
                     "embeddings" if prop == "embeddings" and key not in output else key
                 )
@@ -1811,7 +1711,7 @@ class MLIPPredictUnit(PredictUnit[AtomicData], MLIPPredictUnitProtocol):
                 pred_output[key] = (
                     value if prop == "embeddings" else value * task.normalizer.rmsd
                 )
-                check_finite(task, pred_output[key], prop, _AUXILIARY_LEVELS[prop])
+                check_finite(task, pred_output[key], prop, level)
         # Conservative evaluation needs autograd internally for forces and
         # requested higher derivatives. Completed predictions must not retain
         # those forward graphs when callers save a trajectory of outputs.
@@ -2630,9 +2530,8 @@ class BatchServerPredictUnit(MLIPPredictUnitProtocol):
             )
         self.server_handle = server_handle
         self._model_spec = model_spec
-        # A bounded, owned snapshot detects in-place metadata edits and prevents
-        # a newly allocated dictionary from matching an old id. Array/tensor
-        # metadata bypasses this optimization because external writes can occur.
+        # Keep one value-based validation result. Array/tensor metadata
+        # bypasses the cache because external writes can occur.
         self._validated_info = None
         # Per-call ``.result()`` timeout (seconds). Sourced from
         # ``FAIRCHEM_BATCH_SERVER_TIMEOUT_S`` so callers can override
@@ -2719,27 +2618,39 @@ class BatchServerPredictUnit(MLIPPredictUnitProtocol):
         ``predict_unit.validate_atoms_data`` on a stub ``Atoms`` and
         returns the mutated ``atoms.info`` dict which is applied locally.
 
-        Reuse validation only for the same dictionary, task and immutable
-        metadata values. Charge/spin edits and mutable array values must be
-        revalidated; validation can reject values, not just install defaults.
+        A fresh ASE geometry may carry the same task and metadata. Reapply
+        the cached defaults to that geometry. Changed values and array
+        metadata are revalidated on the server.
         """
         snapshot = _validation_info_snapshot(atoms.info)
         cached = self._validated_info
-        if (
-            snapshot is not None
-            and cached is not None
-            and cached[0] is atoms.info
-            and cached[1] == task_name
-            and cached[2] == snapshot
-        ):
-            return
+        if snapshot is not None and cached is not None and cached[0] == task_name:
+            _, previous, normalized, updates = cached
+            if snapshot == normalized:
+                return
+            if snapshot == previous:
+                atoms.info.update(copy.deepcopy(updates))
+                return
         updated_info = self.server_handle.validate_atoms_data.remote(
             copy.deepcopy(atoms.info), task_name, spec=self._model_spec
         ).result(timeout_s=self._request_timeout_s)
-        atoms.info.update(copy.deepcopy(updated_info))
-        snapshot = _validation_info_snapshot(atoms.info)
+        # The server returns a full dictionary. Preserve the caller's existing
+        # nested objects when validation only added defaults to other fields.
+        updates = updated_info
+        if snapshot is not None:
+            updates = {
+                key: value
+                for key, value in updated_info.items()
+                if key not in atoms.info
+                or _validation_info_snapshot(value)
+                != _validation_info_snapshot(atoms.info[key])
+            }
+        atoms.info.update(copy.deepcopy(updates))
+        normalized = _validation_info_snapshot(atoms.info)
         self._validated_info = (
-            (atoms.info, task_name, snapshot) if snapshot is not None else None
+            (task_name, snapshot, normalized, copy.deepcopy(updates))
+            if snapshot is not None and normalized is not None
+            else None
         )
 
     @cached_property

@@ -18,6 +18,8 @@ from dataclasses import dataclass
 
 import torch
 
+from .wigner_topology import _POLICY, _check_kernel_indices
+
 # Coefficient order used by CoefficientMapping(lmax=2, mmax=2).
 M_TO_L = (0, 2, 6, 3, 7, 1, 5, 8, 4)
 L_TO_M = (0, 5, 1, 3, 8, 6, 2, 4, 7)
@@ -130,6 +132,17 @@ def _rotate_blocks(x: torch.Tensor, w: torch.Tensor) -> list[torch.Tensor]:
     """
     edges = w.shape[0]
     blocks = []
+    if x.device.type == "cpu" and x.dtype == torch.float32:
+        # The degree blocks partition both inputs. Backward through split
+        # joins their gradients once, while each independent slice backward
+        # zero-fills a complete [edges, 9, 2*channels] feature gradient.
+        features = x.split((1, 3, 5), dim=1)
+        rotations = w.split((1, 9, 25), dim=1)
+        for part, rotation in zip(features, rotations, strict=True):
+            width = part.shape[1]
+            matrix = rotation.reshape(edges, width, width)
+            blocks.extend(torch.bmm(matrix, part).unbind(1))
+        return blocks
     for start, width, offset in _BLOCKS:
         matrix = w[:, offset : offset + width * width].reshape(edges, width, width)
         blocks.extend(torch.bmm(matrix, x[:, start : start + width]).unbind(1))
@@ -347,8 +360,19 @@ class _SegmentSum(torch.autograd.Function):
 
     @staticmethod
     def forward(values, target, order, lengths, offsets, num_nodes):
-        sorted_values = values.index_select(0, order)
         chunk = csr_chunk_edges()
+        if (
+            not chunk
+            and values.device.type == "cpu"
+            and values.dtype == torch.float32
+            and not torch.are_deterministic_algorithms_enabled()
+        ):
+            # Keep the validated CPU topology snapshot for backward. Avoid
+            # copying all edge features into CSR order for one-stage FP32.
+            return values.new_zeros((num_nodes,) + values.shape[1:]).index_add(
+                0, target, values
+            )
+        sorted_values = values.index_select(0, order)
         if chunk:
             plan = split_csr_rows(
                 offsets, chunk, values[0].numel() * values.element_size()
@@ -384,21 +408,27 @@ def segmented_sum(values, target, num_nodes):
     """
     Sum existing dtype values by target without a global-prefix subtraction.
     """
+    topology = _segment_topology(target, num_nodes, values.device)
+    return _reduce_segments(values, target, num_nodes, topology)
+
+
+def _segment_topology(target, num_nodes, device):
+    if torch.compiler.is_compiling() or device.type == "xpu" or _CAPTURE_SAFE.get():
+        return None
+    return get_csr_topology(target, num_nodes)
+
+
+def _reduce_segments(values, target, num_nodes, topology):
     if target.ndim != 1 or values.ndim < 1 or values.shape[0] != target.numel():
         raise ValueError(
             "Segment values and target indices must have the same leading length"
         )
-    if (
-        torch.compiler.is_compiling()
-        or values.device.type == "xpu"
-        or _CAPTURE_SAFE.get()
-    ):
+    if topology is None:
         # segment_reduce kernel coverage varies across XPU releases. The XPU
         # fused consumer below owns CSR rows; this reference retains index_add.
         return values.new_zeros((num_nodes,) + values.shape[1:]).index_add(
             0, target, values
         )
-    topology = get_csr_topology(target, num_nodes)
     if not values.shape[0]:
         return values.new_zeros((num_nodes,) + values.shape[1:]) + values.sum() * 0
     return _SegmentSum.apply(
@@ -417,65 +447,31 @@ def consumer_reference(g0, g1, g2, wigner, target, num_nodes, channels, residual
     """
     wigner = compact_wigner(wigner)
     coefficients = _unpack_coefficients(g0, g1, g2, channels)
+    topology = _segment_topology(target, num_nodes, g0.device)
     result = []
     for start, width, offset in _BLOCKS:
         features = torch.stack(coefficients[start : start + width], dim=1)
         matrix = wigner[:, offset : offset + width * width].reshape(-1, width, width)
-        reduced = segmented_sum(torch.bmm(matrix, features), target, num_nodes)
+        reduced = _reduce_segments(
+            torch.bmm(matrix, features), target, num_nodes, topology
+        )
         if residual is not None:
             reduced = reduced + residual[:, start : start + width]
         result.append(reduced)
     return torch.cat(result, dim=1)
 
 
-_VALIDATED_INDICES = OrderedDict()
-_VALIDATION_LOCK = threading.RLock()
-
-
 @torch.compiler.disable
 def _validate_kernel_indices(index, num_nodes):
-    """Check raw-kernel bounds once per immutable topology, with bounded ownership."""
-    try:
-        version = index._version
-    except RuntimeError:
-        version = None
-    key = (
-        id(index),
-        version,
-        num_nodes,
-        index.device,
-        tuple(index.shape),
-        tuple(index.stride()),
-    )
-    with _VALIDATION_LOCK:
-        if version is not None and key in _VALIDATED_INDICES:
-            _VALIDATED_INDICES.move_to_end(key)
-            return
-    if index.numel() and bool(((index < 0) | (index >= num_nodes)).any()):
-        raise ValueError("edge indices are outside the node range")
-    size = index.untyped_storage().nbytes()
-    if version is None or size > 32 * 1024 * 1024:
-        return
-    with _VALIDATION_LOCK:
-        if index._version != version:
-            return
-        for stale in [k for k in _VALIDATED_INDICES if k[0] == id(index)]:
-            del _VALIDATED_INDICES[stale]
-        _VALIDATED_INDICES[key] = index
-        while (
-            len(_VALIDATED_INDICES) > 8
-            or sum(
-                value.untyped_storage().nbytes()
-                for value in _VALIDATED_INDICES.values()
-            )
-            > 32 * 1024 * 1024
-        ):
-            _VALIDATED_INDICES.popitem(last=False)
+    # External eager inputs can have aliases with independent version
+    # counters. Only the private message-passing snapshot is reusable.
+    _check_kernel_indices(index, num_nodes)
 
 
 def _want_xpu_kernel(*values):
     if (
         torch.compiler.is_compiling()
+        or _POLICY.get() is not None
         or not fused_kernel_enabled("WIGNER")
         or _CAPTURE_SAFE.get()
         or getattr(torch._C, "_are_functorch_transforms_active", lambda: False)()
@@ -497,6 +493,32 @@ def _want_xpu_kernel(*values):
     return strict_math_available()
 
 
+def _wigner_fma():
+    policy = _POLICY.get()
+    return policy[1] if policy else os.environ.get("FAIRCHEM_XPU_WIGNER_FMA", "off")
+
+
+def _compiled_wigner_enabled(channels, first, *features):
+    policy = _POLICY.get()
+    enabled = (
+        policy[0] != "reference"
+        if policy
+        else os.environ.get("FAIRCHEM_XPU_COMPILED_WIGNER", "0") == "1"
+    )
+    return (
+        enabled
+        and first.device.type == "xpu"
+        and 0 < channels <= 256
+        and first.dtype == torch.float32
+        and all(t.device == first.device and t.dtype == torch.float32 for t in features)
+        and not torch.is_autocast_enabled("xpu")
+        and not torch.are_deterministic_algorithms_enabled()
+        and not torch._C._are_functorch_transforms_active()
+        and torch.autograd.forward_ad._current_level < 0
+        and not _CAPTURE_SAFE.get()
+    )
+
+
 def producer(x, edge_index, wigner, radial, channels):
     if (
         channels <= 0
@@ -513,6 +535,10 @@ def producer(x, edge_index, wigner, radial, channels):
         12 * channels,
     ):
         raise ValueError("Wigner/radial sizes must match the edge count and channels")
+    if _compiled_wigner_enabled(channels, x, wigner, radial):
+        from fairchem.core.models.uma.nn.xpu_compiled_producer import gather
+
+        return gather(x, edge_index, wigner, radial, _wigner_fma())
     if _want_xpu_kernel(x, wigner, radial) and edge_index.shape[1]:
         from fairchem.core.models.uma.nn.xpu_wigner_kernels import FusedProducer
 
@@ -542,6 +568,10 @@ def producer_projected(x, edge_index, wigner, radial, channels):
         or radial.bias.shape != (12 * channels,)
     ):
         raise ValueError("incompatible Wigner or radial projection shape")
+    if _compiled_wigner_enabled(channels, x, wigner, *radial):
+        from fairchem.core.models.uma.nn.xpu_compiled_producer import gather
+
+        return gather(x, edge_index, wigner, radial.materialize(), _wigner_fma())
     if (
         edges
         and 1 <= radial.hidden.shape[1] <= 512
@@ -574,6 +604,13 @@ def consumer(g0, g1, g2, wigner, target, num_nodes, channels, residual=None):
     residual_compatible = residual is None or (
         residual.device == g0.device and residual.dtype == g0.dtype
     )
+    if residual_compatible and _compiled_wigner_enabled(channels, g0, g1, g2, wigner):
+        from fairchem.core.models.uma.nn.xpu_compiled_consumer import scatter
+
+        reduced = scatter(
+            g0, g1, g2, wigner, target, num_nodes, channels, _wigner_fma()
+        )
+        return reduced if residual is None else reduced + residual
     if (
         edges
         and residual_compatible

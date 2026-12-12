@@ -1,9 +1,10 @@
 # Experimental Intel XPU inference
 
 This branch adds single-device UMA inference through PyTorch's native `xpu`
-backend. It includes strict FP32 and an opt-in FP64 preset. It has **not yet been
-validated on an Intel Arc Pro B70**: CPU regression tests and simulated device
-dispatch cannot establish real XPU kernel correctness or performance.
+backend, with strict FP32 and an opt-in FP64 preset. The [XPU audit](intel_xpu_reaudit_20261122.md)
+reports isolated CPU and hardware measurements with their test conditions.
+For the optional compiled FP32 Wigner operations and gradient paths, see the
+[Series A guide](intel_xpu_series_a.md#compiled-fp32-wigner-operations-on-intel-xpu).
 
 ## Environment
 
@@ -58,11 +59,15 @@ predictor = pretrained_mlip.get_predict_unit(
     inference_settings="xpu",
 )
 atoms = molecule("H2O")
-atoms.info.update(charge=0, spin=1)
+atoms.info.update(charge=0, spin_multiplicity=1)
 atoms.calc = FAIRChemCalculator(predictor, task_name="omol")
 print(atoms.get_potential_energy())
 print(atoms.get_forces())
 ```
+
+For OMol, `spin_multiplicity` is $2S+1$. Use 1 for a singlet and 3 for a
+triplet. The legacy key `spin` remains supported. If both are supplied,
+their integer values must agree.
 
 The `xpu` preset uses the general PyTorch backend, internal neighbor graph v2,
 FP32 parameters, no TF32, no Nitro and eager execution. It merges the linear
@@ -85,11 +90,16 @@ preparing the model. An outer `torch.no_grad()` context is supported because the
 conservative prediction section explicitly enables gradients and then restores
 the caller's state.
 
-FP32 here describes the network's base precision. UMA intentionally accumulates
-system energies and virial terms in FP64. This branch preserves those sums
-and their gradients rather than silently reducing their precision. The
+FP32 here describes the network's base precision. UMA accumulates system
+energies and virial terms in FP64. The fork also computes each structure's
+charge and spin channel corrections in FP64 before returning the corrected
+channels in the network dtype. This reduces accumulation error when a
+periodic cell is replicated many times. The
 validation script probes FP64 `index_add` and its backward operation as well
 as reporting the device's `has_fp64` property when available.
+Wrapped periodic graphs use physical lattice images and the original Cartesian endpoints for edge geometry.
+Large image translations use FP64 on XPU devices that report `has_fp64`, with a CPU fallback.
+Images beyond the consecutive-integer range of FP64 use local integer differences to preserve short bonds.
 
 MoLE merging now preserves the loaded parameter and buffer dtypes, including
 mixed FP32/FP64 buffers. Synthetic CPU FP64 merged/unmerged calculations are
@@ -97,6 +107,69 @@ covered by regression tests. Select `inference_settings="xpu-fp64"` to run the n
 The loader checks the required device operations. For each checkpoint and
 driver, compare energy, forces and stress against a CPU FP64 reference before
 using this mode for production calculations.
+
+## Optional quintic radial tables for UMA-S
+
+For repeated MD evaluations of a frozen UMA-S checkpoint, the portable
+FP32 backend can replace the hidden part of the message-passing radial MLPs
+with a lookup for each layer and ordered element pair. For example, a Pd→O
+edge and an O→Pd edge use separate tables. The initial edge-degree MLP and
+the final learned linear projections still run. This extends radial
+tabulation to the learned hidden features, following the idea in
+[JET-MLIPs](https://arxiv.org/abs/2611.31865).
+
+```python
+from dataclasses import replace
+
+from fairchem.core import pretrained_mlip
+from fairchem.core.units.mlip_unit.api.inference import inference_settings_xpu
+
+settings = replace(
+    inference_settings_xpu(),
+    execution_mode="umas_fast_portable",
+    quintic_radial_mode="table",
+    quintic_radial_intervals=1024,
+)
+predictor = pretrained_mlip.get_predict_unit(
+    "uma-s-1p2", device="xpu:0", inference_settings=settings
+)
+```
+
+| `quintic_radial_mode` | Evaluation |
+| --- | --- |
+| `"off"` (default) | Evaluate the learned radial MLP directly. |
+| `"table"` | Evaluate the piecewise polynomial with PyTorch and differentiate it with autograd. |
+| `"fused"` | Use Intel Triton for lookup and for the usual force/stress backward pass. Curvature requests use a differentiable polynomial adjoint. |
+
+The table builder fits values and first and second distance derivatives at
+both ends of each interval in FP64, then stores six FP32 coefficients per
+hidden channel. In exact arithmetic the polynomial is twice continuously
+differentiable. Rounding the coefficients introduces a small numerical
+error, so check forces, stress and Hessians against `"off"` for the intended
+checkpoint. At 1,024 intervals and 128 hidden channels, the coefficients
+occupy 3 MiB per layer per ordered pair. `quintic_radial_max_bytes` defaults
+to 256 MiB. Include the initial table construction when comparing short runs.
+
+Run the three-way comparison on one B70 using the same UMA-S checkpoint
+and a periodic ASE-readable structure:
+
+```bash
+python -m fairchem.core.scripts.benchmark_quintic_radial \
+    --checkpoint /path/to/uma-s-1p2.pt --device xpu:0 \
+    --structure system.extxyz --validation-structure small-cell.extxyz \
+    --modes off table fused --intervals 1024 --warmup 5 --steps 50 \
+    --stress --output quintic-md.json
+```
+
+Use a small periodic validation cell for the full Cartesian Hessian. By
+default, `off` uses the existing XPU preset's `general` backend. To isolate
+the cost of the radial MLP alone, add `--baseline-backend umas_fast_portable`;
+all three modes then use the same backend. Both comparisons use strict FP32
+with identical starting coordinates and velocities. Each mode runs in a
+fresh process. The JSON records the backend, cold-start cost, warm MD timing
+and peak allocated and reserved memory tracked by PyTorch's XPU allocator.
+Compare numerical errors on the shared validation geometry before interpreting
+the timings on the larger MD system.
 
 ## Hardware acceptance test
 

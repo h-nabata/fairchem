@@ -53,6 +53,7 @@ from fairchem.core.components.calculate import (
 from fairchem.core.components.calculate.simulation_tools.initialization import (
     initialize_momenta,
 )
+from fairchem.core.components.dynamics import ase_md_runner
 from fairchem.core.datasets.common_structures import get_slab_adsorbate
 
 
@@ -740,6 +741,8 @@ def test_same_directory_restarts_match_constrained_nve(tmp_path):
     atoms.set_momenta([[0.012, 0.031, 0], [-0.012, -0.026, 0]])
     atoms.set_constraint(FixBondLengths([[0, 1]]))
     atoms.new_array("labels_int32", np.array([1, 2], dtype=np.int32))
+    atoms.new_array("local_tensor", np.arange(18).reshape(2, 3, 3))
+    atoms.new_array("flags", np.array([0, 255], dtype=np.uint8))
     reference_dir = tmp_path / "reference"
     reference_dir.mkdir()
 
@@ -752,6 +755,7 @@ def test_same_directory_restarts_match_constrained_nve(tmp_path):
             steps=steps,
             timestep_fs=0.5,
             trajectory_interval=1,
+            log_interval=1,
             checkpoint_interval=interval,
         )
         runner._job_config = _create_mock_job_config(str(directory), str(checkpoint))
@@ -759,6 +763,10 @@ def test_same_directory_restarts_match_constrained_nve(tmp_path):
             runner.load_state(str(checkpoint))
             assert isinstance(runner._atoms.constraints[0], FixBondLengths)
             assert runner._atoms.arrays["labels_int32"].dtype == np.int32
+            for key in ("local_tensor", "flags"):
+                npt.assert_array_equal(
+                    runner._atoms.arrays[key], atoms.arrays[key], strict=True
+                )
         return runner, runner.calculate()
 
     reference, _ = run(reference_dir, 9)
@@ -766,6 +774,9 @@ def test_same_directory_restarts_match_constrained_nve(tmp_path):
     run(tmp_path, 8, load=True, interval=4)
     resumed, result = run(tmp_path, 9, load=True)
     assert result["total_steps"] == result["target_steps"] == 9
+    assert (tmp_path / "thermo.log").read_bytes() == (
+        reference_dir / "thermo.log"
+    ).read_bytes()
     reference_frames = pd.read_parquet(reference_dir / "trajectory.parquet")
     frames = pd.read_parquet(tmp_path / "trajectory.parquet")
     assert list(frames.step) == list(range(10))
@@ -991,3 +1002,99 @@ def test_parallel_checkpoint_publication_preserves_shards(tmp_path):
     assert sorted(
         int(path.read_text()) for path in Path(checkpoint).glob("shard-*.json")
     ) == list(range(8))
+
+
+def test_final_checkpoint_can_finish_publication(tmp_path, cu_atoms, monkeypatch):
+    checkpoint = tmp_path / "checkpoint"
+    config = _create_mock_job_config(str(tmp_path), str(checkpoint))
+
+    def fail_close(writer):
+        raise OSError("interrupted at publication")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(ParquetTrajectoryWriter, "close", fail_close)
+        runner = MDRunner(
+            EMT(), VelocityVerletThermostat(), cu_atoms, steps=3, checkpoint_interval=3
+        )
+        runner._job_config = config
+        with pytest.raises(OSError, match="interrupted at publication"):
+            runner.run()
+    assert not (tmp_path / "trajectory.parquet").exists()
+
+    runner = MDRunner(EMT(), VelocityVerletThermostat(), steps=3)
+    runner._job_config = config
+    runner.load_state(str(checkpoint))
+    runner.run()
+    assert pq.read_table(tmp_path / "trajectory.parquet")["step"].to_pylist() == [
+        0,
+        1,
+        2,
+        3,
+    ]
+    assert json.loads((tmp_path / "metadata.json").read_text())["total_steps"] == 3
+
+
+@pytest.mark.parametrize("explicit", [False, True])
+def test_langevin_keeps_fixed_coordinates(cu_atoms, explicit):
+    fixed = FixAtoms(indices=[0, 1])
+    constraints = [fixed]
+    if explicit:
+        constraints.append(FixSubsetCom(indices=np.arange(2, len(cu_atoms))))
+    cu_atoms.set_constraint(constraints)
+    cu_atoms.calc = EMT()
+    before = cu_atoms.positions[:2].copy()
+    dyn = LangevinThermostat(300, 0.01, thermostat_seed=3).build(cu_atoms, 1)
+    dyn.run(4)
+    npt.assert_array_equal(cu_atoms.positions[:2], before)
+
+
+def test_initialize_momenta_with_overlapping_com_constraints():
+    atoms = Atoms(
+        "Cu6",
+        constraint=[FixAtoms(indices=[0]), FixSubsetCom([1, 2]), FixSubsetCom([2, 3])],
+    )
+    initialize_momenta(atoms, 300, 123)
+    momenta = atoms.get_momenta()
+    npt.assert_array_equal(momenta[0], 0.0)
+    for subset in [[1, 2], [2, 3], list(range(6))]:
+        npt.assert_allclose(momenta[subset].sum(axis=0), 0, atol=1e-13)
+    assert atoms.get_kinetic_energy() > 0
+    initialize_momenta(atoms, 0, 123)
+    npt.assert_array_equal(atoms.get_momenta(), 0.0)
+
+
+def test_trajectory_buffer_owns_native_arrays_and_nullable_vectors(tmp_path):
+    path = tmp_path / "trajectory.parquet"
+    frame = TrajectoryFrame.from_atoms(Atoms("He"), 0)
+    first_positions = frame.positions.copy()
+    with ParquetTrajectoryWriter(path, 4) as writer:
+        writer.append(frame)
+        frame.step = 1
+        frame.positions[:] = 2.0
+        frame.forces = np.ones((1, 3), dtype=np.float32)
+        writer.append(frame)
+        frame.forces[:] = -1
+        writer.append(TrajectoryFrame.from_atoms(Atoms(), 2))
+    first, second, empty = pq.read_table(path).to_pylist()
+    npt.assert_array_equal(first["positions"], first_positions)
+    assert first["forces"] is None
+    assert second["forces"] == [[1.0, 1.0, 1.0]]
+    assert empty["positions"] == []
+
+
+@pytest.mark.parametrize("device", [None, "xpu:1"])
+def test_langevin_uma_runner_device_and_friction(cu_atoms, monkeypatch, device):
+    from unittest.mock import Mock
+
+    load = Mock(return_value=object())
+    monkeypatch.setattr(ase_md_runner.pretrained_mlip, "get_predict_unit", load)
+    monkeypatch.setattr(ase_md_runner, "FAIRChemCalculator", lambda *a, **kw: EMT())
+    dynamics = Mock(wraps=ase_md_runner.Langevin)
+    monkeypatch.setattr(ase_md_runner, "Langevin", dynamics)
+    runner = ase_md_runner.ASELangevinUMARunner(
+        [cu_atoms], device=device, friction_ps_inv=3, steps_total=1, warmup_steps=1
+    )
+    assert len(runner.run()) == 1
+    assert load.call_args.kwargs["device"] == device
+    assert load.call_args.kwargs["workers"] == 1
+    assert dynamics.call_args.kwargs["friction"] == pytest.approx(3 / (1000 * units.fs))

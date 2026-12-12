@@ -7,10 +7,10 @@ train_dataset:
     train:
       src: ??
   format: ase_db
+  a2g_args:
+    r_stress: false
   transforms:
     common_transform:
-      dataset_name: ${data.dataset_name}
-    stress_reshape_transform:
       dataset_name: ${data.dataset_name}
 
 val_dataset:
@@ -18,10 +18,10 @@ val_dataset:
     val:
       src: ??
   format: ase_db
+  a2g_args:
+    r_stress: false
   transforms:
     common_transform:
-      dataset_name: ${data.dataset_name}
-    stress_reshape_transform:
       dataset_name: ${data.dataset_name}
 
 regress_stress: True

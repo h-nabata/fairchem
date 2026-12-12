@@ -410,6 +410,29 @@ def test_merge_requires_exact_element_ratio_and_pnorm_system_count():
         )
 
 
+@pytest.mark.skipif(not torch.xpu.is_available(), reason="requires XPU")
+def test_compiled_xpu_mole_preserves_routing_when_row_counts_change():
+    device = torch.device("xpu", torch.xpu.current_device())
+    coefficients = torch.randn(3, 2, device=device, requires_grad=True)
+    state = MOLEGlobals(coefficients, torch.tensor([2, 3, 2]))
+    layer = MOLE(2, 4, 5, state, bias=True).to(device)
+    compiled = torch.compile(layer, backend="eager", dynamic=True)
+    x = torch.randn(7, 4, device=device, requires_grad=True)
+
+    for counts in ([2, 3, 2], [3, 1, 3]):
+        state.mole_sizes.copy_(torch.tensor(counts))
+        actual = compiled(x)
+        expected = layer(x)
+        torch.testing.assert_close(actual, expected)
+        variables = (x, coefficients, *layer.parameters())
+        for result, reference in zip(
+            torch.autograd.grad(actual.square().sum(), variables),
+            torch.autograd.grad(expected.square().sum(), variables),
+            strict=True,
+        ):
+            torch.testing.assert_close(result, reference)
+
+
 def test_grouped_mole_chunk_preserves_routing_gradients():
     sizes = torch.tensor([4, 2, 0, 5, 3])
     coefficients = torch.randn(5, 3, dtype=torch.float64, requires_grad=True)
@@ -434,3 +457,108 @@ def test_grouped_mole_chunk_preserves_routing_gradients():
         torch.testing.assert_close(a, b)
     sizes[0] += 1
     assert state.row_layout(3, len(x), x.device)[1] is not plan
+
+
+@pytest.mark.parametrize(
+    ("sizes", "start", "rows", "uniform"),
+    [
+        ([0, 3, 3, 3, 0], 0, 9, True),
+        ([2, 4, 2, 5, 1], 4, 6, True),  # a chunk intersects three systems equally
+        ([2, 0, 2, 2], 0, 6, False),  # mixed weights are not consecutive
+        ([2, 3, 2], 0, 7, False),
+    ],
+)
+@pytest.mark.parametrize("width", [1, 2])
+@pytest.mark.parametrize(
+    "device",
+    [
+        "cpu",
+        pytest.param(
+            "xpu",
+            marks=pytest.mark.skipif(
+                not torch.xpu.is_available(), reason="requires XPU"
+            ),
+        ),
+    ],
+)
+def test_grouped_mole_only_skips_padding_for_aligned_weights(
+    sizes, start, rows, uniform, width, device
+):
+    sizes = torch.tensor(sizes)
+    coeff = torch.randn(
+        len(sizes), 3, dtype=torch.float64, device=device, requires_grad=True
+    )
+    state = MOLEGlobals(coeff, sizes, ac_start_idx=start)
+    layer = MOLE(3, 4, 5, state, bias=(width == 2)).to(
+        device=device, dtype=torch.float64
+    )
+    # Strided SO(2) channels as well as ordinary matrices reach the same layer.
+    x = torch.randn(rows, 4, width, dtype=torch.float64, device=device).transpose(1, 2)
+    x = (x.squeeze(1) if width == 1 else x).requires_grad_()
+    actual = layer(x)
+    ids = torch.repeat_interleave(torch.arange(len(sizes)), sizes)[start : start + rows]
+    weights = torch.einsum("be,eoi->boi", coeff, layer.weights)
+    expected = torch.einsum("b...i,boi->b...o", x, weights[ids.to(device)])
+    if layer.bias is not None:
+        expected = expected + layer.bias
+    plan = state.row_layout(start, rows, x.device)[1]
+    assert plan is not None
+    assert (plan.index is None) == uniform
+    torch.testing.assert_close(actual, expected)
+    variables = (x, coeff, *layer.parameters())
+
+    def derivatives(y):
+        first = torch.autograd.grad(y.square().sum(), variables, create_graph=True)
+        return (
+            *first,
+            *torch.autograd.grad(sum(g.square().sum() for g in first), variables),
+        )
+
+    for a, b in zip(derivatives(actual), derivatives(expected), strict=True):
+        torch.testing.assert_close(a, b)
+
+
+def test_uniform_mole_layout_reads_live_inference_inputs_and_weights():
+    sizes = torch.tensor([3, 3, 3])
+    coefficients = torch.eye(3)
+    state = MOLEGlobals(coefficients, sizes)
+    layer = MOLE(3, 1, 1, state, bias=False).requires_grad_(False)
+    x = torch.ones(9, 1)
+    with torch.inference_mode():
+        for counts in ([3, 3, 3], [2, 3, 4], [3, 3, 3]):
+            sizes.numpy()[:] = counts  # external mutation does not bump sizes._version
+            layer.weights.add_(0.25)
+            coefficients.mul_(0.5)
+            x.add_(0.5)
+            expected = (coefficients @ layer.weights[:, 0, 0]).repeat_interleave(sizes)
+            torch.testing.assert_close(layer(x).flatten(), expected * x.flatten())
+
+
+def test_mole_chunk_invalidates_cpu_counts_mutated_through_numpy():
+    sizes = torch.tensor([3, 0, 2, 2])
+    routing = torch.eye(4)
+    state = MOLEGlobals(routing, sizes, ac_start_idx=2)
+    layer = MOLE(4, 1, 1, state, bias=False)
+    with torch.no_grad():
+        layer.weights[:, 0, 0].copy_(torch.arange(1, 5))
+    x = torch.ones(4, 1)
+    assert layer(x).flatten().tolist() == [1, 3, 3, 4]
+    sizes.numpy()[:] = [2, 0, 4, 1]
+    assert layer(x).flatten().tolist() == [3, 3, 3, 3]
+
+
+@pytest.mark.parametrize("edge_count", [0, 1, 7, 32])
+def test_single_system_mole_counts_local_and_padding_edges_from_shape(edge_count):
+    # Meta tensors expose dimensions only. A CPU transfer or target lookup
+    # cannot provide their values, just as the fast path must not need them.
+    state = SimpleNamespace(num_experts=2, global_mole_tensors=SimpleNamespace())
+    with torch.inference_mode():
+        eSCNMDMoeBackbone.set_MOLE_sizes(
+            state,
+            1,
+            torch.empty(11, dtype=torch.long, device="meta"),
+            torch.empty((2, edge_count), dtype=torch.long, device="meta"),
+        )
+    result = state.global_mole_tensors.mole_sizes
+    torch.testing.assert_close(result, torch.tensor([edge_count], dtype=torch.int))
+    assert not result.is_inference()

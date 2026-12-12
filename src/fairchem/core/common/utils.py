@@ -98,9 +98,12 @@ def conditional_grad(dec):
 
     # Adapted from https://stackoverflow.com/questions/60907323/accessing-class-property-as-decorator-argument
     def decorator(func):
+        # PyTorch's grad-mode decorator creates a fresh context on each call.
+        # Reuse the decorated function so Dynamo can guard a stable callable.
+        with_grad_mode = dec(func)
+
         @wraps(func)
         def cls_method(self, *args, **kwargs):
-            f = func
             if hasattr(self, "regress_config"):
                 regress_forces = any(
                     getattr(self.regress_config, name, False)
@@ -126,8 +129,8 @@ def conditional_grad(dec):
                 regress_forces = self.regress_forces
                 direct_forces = getattr(self, "direct_forces", 0)
             if regress_forces and not direct_forces:
-                f = dec(func)
-            return f(self, *args, **kwargs)
+                return with_grad_mode(self, *args, **kwargs)
+            return func(self, *args, **kwargs)
 
         return cls_method
 

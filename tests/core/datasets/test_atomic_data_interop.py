@@ -454,6 +454,40 @@ def test_ase_isotope_bits_and_implicit_masses_survive_model_dtype_changes():
             np.testing.assert_array_equal(restored.get_masses(), original.get_masses())
 
 
+def test_singleton_batch_roundtrip_preserves_scalar_and_object_fields():
+    source = _data()
+    source.extra = torch.tensor(1.5)
+    source.info = {"labels": ["old"]}
+    source.label = "one"
+    for _ in range(2):
+        batch = atomicdata_list_to_batch([source])
+        result = batch.get_example(0)
+        assert result.extra.shape == ()
+        assert result.label == "one"
+        assert result.info == {"labels": ["old"]}
+        result.info["labels"].append("new")
+        assert batch.info == [{"labels": ["old"]}]
+        result.info["labels"].pop()
+        source = result
+
+
+def test_failed_field_conversion_keeps_original_tensors():
+    data = _data()
+    original = {key: value for key, value in data if torch.is_tensor(value)}
+    calls = 0
+
+    def fail(tensor):
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise RuntimeError("conversion failed")
+        return tensor.clone()
+
+    with pytest.raises(RuntimeError, match="conversion failed"):
+        data.apply(fail)
+    assert all(data[key] is value for key, value in original.items())
+
+
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
 def test_structure_only_graph_keeps_nonperiodic_pos_exact_and_owned(dtype):
     atoms = molecule("H2O")

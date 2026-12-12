@@ -29,7 +29,9 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
-GEMM_PRECISIONS = frozenset({"fp32", "bf16", "fp16", "bf16_split2", "bf16_split3"})
+GEMM_PRECISIONS = frozenset(
+    {"fp32", "bf16", "fp16", "bf16_3prod", "bf16_split2", "bf16_split3"}
+)
 
 
 _FORWARD_CHECKS = ContextVar("fairchem_approximate_linear_finite_checks", default=None)
@@ -113,7 +115,7 @@ def _preflight_approximate_state(module, state_dict, prefix, *args) -> None:
 
 def _components(tensor: torch.Tensor, precision: str) -> list[torch.Tensor]:
     dtype = torch.float16 if precision == "fp16" else torch.bfloat16
-    count = {"bf16_split2": 2, "bf16_split3": 3}.get(precision, 1)
+    count = {"bf16_3prod": 2, "bf16_split2": 2, "bf16_split3": 3}.get(precision, 1)
     residual = tensor
     components = []
     for index in range(count):
@@ -181,13 +183,17 @@ class _ReducedGEMM(torch.autograd.Function):
         ws = _components(weight, precision)
         for component in (*xs, *ws):
             _require_finite(component, "reduced-precision operand (cast overflow)")
-        # All 4 / 9 products, smallest component pairs first. These names
-        # describe this algorithm, not Intel oneMKL's bf16x2 / bf16x3 modes.
-        pairs = sorted(
-            ((i, j) for i in range(len(xs)) for j in range(len(ws))),
-            key=lambda pair: sum(pair),
-            reverse=True,
-        )
+        # Add small corrections first. Only bf16_3prod omits the low-low
+        # product. Its FP32 straight-through VJP/JVP uses both weight parts,
+        # just like bf16_split2, since the high input multiplies both.
+        if precision == "bf16_3prod":
+            pairs = [(0, 1), (1, 0), (0, 0)]
+        else:
+            pairs = sorted(
+                ((i, j) for i in range(len(xs)) for j in range(len(ws))),
+                key=lambda pair: sum(pair),
+                reverse=True,
+            )
         result = None
         for i, j in pairs:
             term = _mm_fp32_output(xs[i], ws[j].T, emulation)
@@ -196,7 +202,7 @@ class _ReducedGEMM(torch.autograd.Function):
             else:
                 # Custom-autograd forward does not record this accumulation.
                 # The first GEMM owns the buffer; preserve summation order while
-                # avoiding a full output allocation for each of the 4/9 terms.
+                # avoiding a full output allocation for each additional term.
                 result.add_(term)
         return result
 

@@ -118,6 +118,15 @@ predictor = pretrained_mlip.get_predict_unit(
 )
 ```
 
+With deterministic PyTorch algorithms enabled, UMA training follows the
+upstream cell traversal for small, uncached version-2 graphs using the original
+edge order and coordinates wrapped along periodic axes. Unwrapped coordinates
+can produce a different edge order for the same physical neighbor set. The random local rotation is sampled in edge order, which can affect
+the trajectory of a seeded optimizer. With a non-strict neighbor cap, this path
+uses at most 32,768 unpruned atom/image pairs (atom count times the largest
+image count in the batch). Larger graphs keep the bounded search. Strict
+neighbor caps retain their existing tie-selection policy at every size.
+
 For memory-limited runs, set `compact_angular_weights=True` to apply the
 original real/imaginary SO(2) weights in fast backends and reuse each degree's
 SO(3) weight in the l=2 backbone. Set `radial_layer_group_size=1` to project
@@ -161,6 +170,48 @@ input width 1–2048 and output width 16–512. The fused final radial projectio
 accepts hidden width 1–512. Unsupported layouts or transformation modes use the
 native path. Kernel compilation/execution errors propagate.
 
+### Compiled FP32 Wigner operations on Intel XPU
+
+Set `FAIRCHEM_XPU_COMPILED_WIGNER=1` before preparing a predictor with
+`execution_mode="umas_fast_portable"` to opt into the Triton-XPU producer and
+consumer and their force adjoints. They support eager and compiled execution
+for UMA-S with `lmax=mmax=2` and 1–256 sphere channels. The producer loads
+source and target features per degree, rotates them, multiplies by their
+radial coefficients, and writes the three buffers for the SO(2) linear
+layers. The consumer applies the inverse rotation and accumulates each edge
+into its target atom. Both first derivatives use FP32 and propagate coordinate
+gradients through Wigner and radial features. For the 128-channel UMA-S shape,
+the producer uses two subgroups per edge for the forward pass and one for
+the first adjoint. The scatter adjoint processes eight independent edges per
+workgroup and masks incomplete edge tiles. Channel sums use FP32 and address
+offsets retain their 64-bit range. These launch choices were profiled on Arc
+Pro B70; other channel widths keep one edge per scatter-adjoint workgroup.
+The Intel compiler must have
+fast math disabled. GPU atomic sums and different FP32 reduction orders can
+give slightly different forces and relaxation paths.
+
+The flag is off by default. During XPU Graph capture, autocast, forward-mode
+AD and functional transforms, the portable backend uses its existing dispatch.
+Requests for a differentiable backward in eager mode use native PyTorch
+adjoints for higher-order derivatives. The new atomic kernels also defer to
+the existing path when deterministic algorithms are requested. Non-XPU devices
+do not load these optional kernels. An unavailable Triton-XPU installation,
+invalid edge indices, or an incompatible math policy raises an error when the
+indicated operation requires it.
+
+For a geometry optimization, compare the same weights, task, input, dtype,
+optimizer and force threshold on each run. Set `compile=True` to compile the
+model. The existing optional `edge_chunk_size` pads to a multiple of that many
+edges using zero-envelope self-edges. It can reduce shape-dependent startup
+costs at the expense of extra work and memory. For example, 1056 maps
+28,646–29,536 physical edges to a single bucket of 29,568. Measure initial
+load/warm-up, the complete optimization time including all updates, and the
+peak XPU allocated and reserved memory. Check converged coordinates and forces
+with a CPU reference. A PyTorch trace with
+`fairchem_xpu::wigner_gather`, `fairchem_xpu::wigner_scatter`, and their
+`_adjoint` events verifies custom-operator dispatch.
+
+
 ```bash
 FAIRCHEM_XPU_FUSED_KERNELS=1 python -m \
   fairchem.core.models.uma.nn.xpu_wigner_benchmark \
@@ -191,6 +242,10 @@ requests energy, forces and stress together, avoiding duplicate model evaluation
 inside each timing sample. It records the settings and checks against the CPU
 reference. Its small built-in structures do not predict production MD throughput;
 measure the actual sequence, including neighbor rebuilds and cold preparation.
+
+### Native activation checkpointing for dense periodic systems
+
+With the UMA `general` backend, set `activation_checkpointing=True` to recompute edge embeddings and message-passing chunks during backward. The optional `activation_checkpoint_chunk_size` sets the maximum number of edges per recomputed chunk. Existing checkpoints without a custom value use 131,072 edges when checkpointing is enabled. Smaller chunks can reduce peak GPU memory and add launches or recomputation overhead. `edge_chunk_size` separately controls padding of the edge count. Compare peak memory and step time on the target structure using the [periodic MD benchmark](../../../benchmarks/uma/README.md).
 
 ## Curvature and batches
 

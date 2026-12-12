@@ -1,0 +1,235 @@
+{
+  "host_candidates": [
+    {
+      "name": "aten::_local_scalar_dense",
+      "scope": null,
+      "calls": 180,
+      "sum_us": 107122.12999999999
+    },
+    {
+      "name": "aten::is_nonzero",
+      "scope": null,
+      "calls": 57,
+      "sum_us": 103926.89099999999
+    },
+    {
+      "name": "aten::is_nonzero",
+      "scope": "fairchem_xpu::wigner_scatter",
+      "calls": 12,
+      "sum_us": 67879.39899999999
+    },
+    {
+      "name": "aten::_local_scalar_dense",
+      "scope": "fairchem_xpu::wigner_scatter",
+      "calls": 12,
+      "sum_us": 67854.53499999999
+    },
+    {
+      "name": "aten::is_nonzero",
+      "scope": "fairchem_xpu::wigner_scatter_adjoint",
+      "calls": 12,
+      "sum_us": 38885.992999999995
+    },
+    {
+      "name": "aten::_local_scalar_dense",
+      "scope": "fairchem_xpu::wigner_scatter_adjoint",
+      "calls": 12,
+      "sum_us": 38861.259000000005
+    },
+    {
+      "name": "aten::copy_",
+      "scope": null,
+      "calls": 135,
+      "sum_us": 15057.052999999998
+    },
+    {
+      "name": "aten::nonzero",
+      "scope": null,
+      "calls": 9,
+      "sum_us": 1893.194
+    }
+  ],
+  "host_wait_apis": [
+    {
+      "name": "zeEventHostSynchronize",
+      "scope": null,
+      "calls": 108,
+      "sum_us": 955.4089999999997
+    },
+    {
+      "name": "zeEventHostSynchronize",
+      "scope": "fairchem_xpu::wigner_scatter",
+      "calls": 12,
+      "sum_us": 102.387
+    },
+    {
+      "name": "zeEventHostSynchronize",
+      "scope": "fairchem_xpu::wigner_scatter_adjoint",
+      "calls": 12,
+      "sum_us": 101.627
+    },
+    {
+      "name": "zeDeviceSynchronize",
+      "scope": null,
+      "calls": 10,
+      "sum_us": 36.763
+    }
+  ],
+  "device_copies": [
+    {
+      "name": "Memcpy D2M (Device -> Host (User Allocated))",
+      "cpu_op": "aten::_local_scalar_dense",
+      "scope": null,
+      "calls": 63,
+      "sum_us": 89.93100000000004,
+      "reported_bytes": 252
+    },
+    {
+      "name": "Memcpy M2D (Host (User Allocated) -> Device)",
+      "cpu_op": "aten::copy_",
+      "scope": null,
+      "calls": 33,
+      "sum_us": 78.16699999999999,
+      "reported_bytes": 94197
+    },
+    {
+      "name": "Memcpy D2D (Device -> Device)",
+      "cpu_op": "aten::copy_",
+      "scope": null,
+      "calls": 21,
+      "sum_us": 28.172999999999995,
+      "reported_bytes": 51318
+    },
+    {
+      "name": "Memcpy D2M (Device -> Host (User Allocated))",
+      "cpu_op": "aten::_local_scalar_dense",
+      "scope": "fairchem_xpu::wigner_scatter_adjoint",
+      "calls": 12,
+      "sum_us": 21.712999999999997,
+      "reported_bytes": 12
+    },
+    {
+      "name": "Memcpy D2M (Device -> Host (User Allocated))",
+      "cpu_op": "aten::_local_scalar_dense",
+      "scope": "fairchem_xpu::wigner_scatter",
+      "calls": 12,
+      "sum_us": 17.807999999999996,
+      "reported_bytes": 12
+    },
+    {
+      "name": "Memcpy D2M (Device -> Host (User Allocated))",
+      "cpu_op": "aten::copy_",
+      "scope": null,
+      "calls": 12,
+      "sum_us": 15.725999999999999,
+      "reported_bytes": 25677
+    }
+  ],
+  "device_indices": [
+    0
+  ],
+  "device_kernel_events": 2709,
+  "top_device_kernels": [
+    {
+      "name": "gemm_kernel",
+      "calls": 351,
+      "sum_us": 126614.22400000015
+    },
+    {
+      "name": "_producer_block",
+      "calls": 72,
+      "sum_us": 60613.407999999974
+    },
+    {
+      "name": "_edge_slabs_adjoint",
+      "calls": 12,
+      "sum_us": 18113.327
+    },
+    {
+      "name": "_edge_slabs",
+      "calls": 12,
+      "sum_us": 15972.911999999998
+    },
+    {
+      "name": "triton_poi_fused_add_mul_slice_slice_backward_squeeze_sum_view_13",
+      "calls": 12,
+      "sum_us": 6079.267
+    },
+    {
+      "name": "triton_poi_fused_add_cat_mul_sigmoid_backward_silu_backward_slice_slice_backward_view_14",
+      "calls": 12,
+      "sum_us": 4199.683
+    },
+    {
+      "name": "triton_poi_fused_mul_unsqueeze_view_49",
+      "calls": 12,
+      "sum_us": 3481.141
+    },
+    {
+      "name": "triton_poi_fused_mul_unsqueeze_view_16",
+      "calls": 12,
+      "sum_us": 3311.5570000000002
+    },
+    {
+      "name": "triton_poi_fused_cat_mul_silu_slice_split_with_sizes_view_46",
+      "calls": 12,
+      "sum_us": 2822.078
+    },
+    {
+      "name": "triton_poi_fused_mul_slice_unsqueeze_view_52",
+      "calls": 12,
+      "sum_us": 1768.6399999999999
+    },
+    {
+      "name": "triton_poi_fused_mul_slice_unsqueeze_view_15",
+      "calls": 12,
+      "sum_us": 1515.5159999999998
+    },
+    {
+      "name": "triton_poi_fused_index_add_mul_new_zeros_slice_unsqueeze_view_25",
+      "calls": 3,
+      "sum_us": 1493.123
+    },
+    {
+      "name": "triton_poi_fused_sigmoid_split_with_sizes_45",
+      "calls": 12,
+      "sum_us": 1333.015
+    },
+    {
+      "name": "triton_poi_fused_index_add_mul_new_zeros_slice_unsqueeze_view_23",
+      "calls": 3,
+      "sum_us": 991.4569999999999
+    },
+    {
+      "name": "triton_per_fused_native_layer_norm_native_layer_norm_backward_select_silu_backward_28",
+      "calls": 9,
+      "sum_us": 703.953
+    },
+    {
+      "name": "triton_poi_fused_add_addmm_index_index_select_unbind_27",
+      "calls": 3,
+      "sum_us": 665.415
+    },
+    {
+      "name": "triton_per_fused_add_index_select_mul_slice_slice_backward_sum_unsqueeze_view_32",
+      "calls": 3,
+      "sum_us": 597.2900000000001
+    },
+    {
+      "name": "triton_red_fused_add_bmm_clone_copy_div_expand_index_select_mul_permute_pow_slice_squeeze_sum_transpose_unsqueeze_view_11",
+      "calls": 12,
+      "sum_us": 548.4319999999999
+    },
+    {
+      "name": "triton_poi_fused_add_copy_index_select_mul_pow_slice_view_39",
+      "calls": 27,
+      "sum_us": 540.305
+    },
+    {
+      "name": "triton_per_fused_native_layer_norm_silu_19",
+      "calls": 9,
+      "sum_us": 393.22499999999997
+    }
+  ],
+  "scope": "Host candidates can execute entirely on CPU. Durations include dispatch and pending work. Wait API durations cover only observed calls. Nested calls and asynchronous device durations can overlap. Device rows cover the full trace. Missing events can reflect profiler support."
+}

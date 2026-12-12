@@ -434,7 +434,10 @@ def test_serial_dyneb_calculators_share_one_predictor_and_separate_ase_caches():
 
     predictor = _public_predictor()
     predictor.inference_settings.merge_mole = False
-    factory = lambda: FAIRChemCalculator(predictor, task_name="omol")
+
+    def factory():
+        return FAIRChemCalculator(predictor, task_name="omol")
+
     images = [
         Atoms("H2", positions=[[0, 0, 0], [x, 0, 0]], cell=[12] * 3)
         for x in (0.7, 0.9, 1.1)
@@ -453,5 +456,5 @@ def test_serial_dyneb_calculators_share_one_predictor_and_separate_ase_caches():
         assert image.calc.predictor is predictor
         ref = image.copy()
         ref.calc = factory()
-        assert ref.get_potential_energy() == pytest.approx(energy)
+        assert ref.get_potential_energy() == pytest.approx(energy, abs=1e-8)
         np.testing.assert_allclose(ref.get_forces(), forces, rtol=3e-5, atol=1e-8)

@@ -17,6 +17,7 @@ from fairchem.core.datasets.collaters.simple_collater import data_list_collater
 from fairchem.core.graph.geometry import (
     compute_minkowski_op,
     minimum_image_displacement,
+    wrap_positions,
     wrap_positions_torch,
 )
 
@@ -242,3 +243,86 @@ def test_collated_batch_matches_general_find_mic():
         batch.batch,
         minkowski_op=batch.minkowski_op.double(),
     )
+
+
+@pytest.mark.parametrize("rotated", [False, True])
+def test_large_fp32_periodic_displacements_match_wide_input(rotated):
+    # Rotate the wire onto y to also exercise a non-diagonal basis.
+    basis = torch.diag(torch.tensor([3.0, 6.0, 7.0]))
+    pos = torch.tensor([[1e8, 0.25, 1.0], [0.25, 1.0, 2.0]])
+    if rotated:
+        basis = basis.roll(1, dims=-1)
+        pos = pos.roll(1, dims=-1)
+    pos.requires_grad_()
+    basis.requires_grad_()
+    flags = torch.tensor([[True, False, False]])
+    for op in (
+        lambda x, c: wrap_positions(x, c, flags[0]),
+        lambda x, c: wrap_positions_torch(
+            x, c.expand(len(x), -1, -1), flags.expand(len(x), -1)
+        ),
+        lambda x, c: minimum_image_displacement(x, c, flags),
+    ):
+        got = op(pos, basis)
+        ref = op(pos.double(), basis.double())
+        torch.testing.assert_close(got, ref.float())
+        got_grads = torch.autograd.grad(got.square().sum(), (pos, basis))
+        ref_grads = torch.autograd.grad(ref.square().sum(), (pos, basis))
+        for actual, expected in zip(got_grads, ref_grads, strict=True):
+            torch.testing.assert_close(actual, expected)
+
+
+def test_wide_image_device_uses_the_specific_xpu_capability(monkeypatch):
+    from types import SimpleNamespace
+
+    from fairchem.core.graph.geometry import wide_image_device
+
+    def properties(index):
+        if index == 3:
+            raise RuntimeError("device properties unavailable")
+        if index == 2:
+            return SimpleNamespace()
+        return SimpleNamespace(has_fp64=index == 1)
+
+    monkeypatch.setattr(torch.xpu, "get_device_properties", properties)
+    cpu = torch.device("cpu")
+    assert wide_image_device(torch.device("xpu:0")) == cpu
+    assert wide_image_device(torch.device("xpu:1")) == torch.device("xpu:1")
+    assert wide_image_device(torch.device("xpu:2")) == cpu
+    assert wide_image_device(torch.device("xpu:3")) == cpu
+    assert wide_image_device(cpu) == cpu
+    assert wide_image_device(torch.device("cuda:2")) == torch.device("cuda:2")
+    assert wide_image_device(torch.device("mps")) == cpu
+    monkeypatch.setattr(torch.xpu, "current_device", lambda: 1)
+    assert wide_image_device(torch.device("xpu")) == torch.device("xpu:1")
+
+    # Compile one caller for different ordinals with opposite capabilities.
+    # The result must remain specific to the device even on a CPU-only host.
+    def dispatch(value, index):
+        target = wide_image_device(torch.device("xpu", index))
+        return value + (2 if target.type == "xpu" else 1)
+
+    compiled = torch.compile(dispatch, backend="eager", fullgraph=True, dynamic=False)
+    for index, expected in ((0, 1), (1, 2), (0, 1)):
+        assert compiled(torch.tensor(0), index).item() == expected
+    monkeypatch.delattr(torch.xpu, "get_device_properties")
+    assert wide_image_device(torch.device("xpu:1")) == cpu
+
+
+@pytest.mark.skipif(not torch.xpu.is_available(), reason="requires an Intel XPU")
+def test_native_xpu_wide_image_device_and_compiled_precision():
+    from fairchem.core.graph.geometry import wide_image_device
+
+    device = torch.device("xpu", torch.xpu.current_device())
+    if not getattr(torch.xpu.get_device_properties(device), "has_fp64", False):
+        pytest.skip("requires native FP64")
+    assert wide_image_device(device) == device
+
+    def residual(value):
+        return (value.to(wide_image_device(value.device), torch.float64) - 1).to(
+            value.device
+        )
+
+    value = torch.tensor(1 + 2.0**-40, device=device, dtype=torch.float64)
+    compiled = torch.compile(residual, backend="eager", fullgraph=True)
+    assert compiled(value).item() == 2.0**-40

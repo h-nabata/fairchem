@@ -87,6 +87,9 @@ def test_gscdb_runner_loads_required_species_and_sets_omol_metadata(tmp_path):
         atoms.info.update(charge="0", multiplicity="1")
         structures[name] = atoms
 
+    del structures["h2"].info["multiplicity"]
+    structures["h2"].info["spin_multiplicity"] = 1
+
     input_path = tmp_path / "gscdb_inputs.pkl"
     _write_input_data(
         input_path,

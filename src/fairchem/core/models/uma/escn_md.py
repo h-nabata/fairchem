@@ -30,12 +30,14 @@ from fairchem.core.common.registry import registry
 from fairchem.core.common.utils import conditional_grad
 from fairchem.core.graph.compute import (
     canonicalize_external_edges,
+    edge_strain_for_stress,
     external_edge_geometry,
     filter_edges_by_node_partition,
     generate_graph,
     spatially_order_graph,
+    stress_geometry_risks,
 )
-from fairchem.core.models.base import HeadInterface
+from fairchem.core.models.base import HeadInterface, supports_graph_retention
 from fairchem.core.models.uma.common.quaternion.quaternion_wigner_utils import (
     create_wigner_data_module,
 )
@@ -77,6 +79,7 @@ from fairchem.core.models.uma.outputs import (
 )
 from fairchem.core.models.utils.irreps import cg_change_mat, irreps_sum
 from fairchem.core.units.mlip_unit.api.inference import (
+    validate_checkpoint_chunk_size,
     validate_uma_atoms_data,
 )
 from fairchem.core.units.mlip_unit.mlip_unit import OutputSpec, Task
@@ -183,6 +186,25 @@ def validate_contiguous_channels(channels: list[int], name: str) -> tuple[int, i
     return sorted_channels[0], sorted_channels[-1] + 1
 
 
+def _balance_channel_values(channels, targets, natoms, batch):
+    # A system may contain tens of thousands of atoms. Accumulating the mean
+    # correction in FP32 makes even identical periodic replicas size-dependent.
+    values = channels.double()
+    if len(natoms) == 1:
+        sums = values.sum(dim=0, keepdim=True)
+    else:
+        sums = values.new_zeros((len(natoms), values.shape[1]))
+        sums.index_add_(0, batch, values)
+    if gp_utils.initialized():
+        # Every rank consumes the global correction, so its backward must also
+        # sum across ranks (unlike the final per-system energy reduction).
+        sums = gp_utils.all_reduce_sum_with_grad(sums)
+    corrections = (sums - targets) / natoms[:, None]
+    if len(natoms) != 1:
+        corrections = corrections[batch]
+    return (values - corrections).to(channels.dtype)
+
+
 def balance_channels_batched(
     emb: torch.Tensor,
     target: torch.Tensor,
@@ -215,27 +237,12 @@ def balance_channels_batched(
     reduced across the group with a differentiable all-reduce.
     """
     out_emb = emb.clone() if output is None else output
-    num_systems = len(natoms)
-    n_channels = end_idx - start_idx
-
-    # Batched extraction: [num_atoms, n_channels]
-    channels_to_balance = emb[:, 0, start_idx:end_idx]
-
-    # Batched sum: [num_systems, n_channels]
-    system_sums = torch.zeros(
-        num_systems, n_channels, device=emb.device, dtype=emb.dtype
+    out_emb[:, 0, start_idx:end_idx] = _balance_channel_values(
+        emb[:, 0, start_idx:end_idx],
+        (target.double() - target_offset)[:, None],
+        natoms,
+        batch,
     )
-    system_sums.index_add_(0, batch, channels_to_balance)
-
-    # Reduce partial sums across all graph parallel ranks
-    if gp_utils.initialized():
-        system_sums = gp_utils.all_reduce_sum_with_grad(system_sums)
-
-    # Batched correction: broadcast target to all channels
-    target_sums = (target - target_offset).unsqueeze(1).expand(-1, n_channels)
-    corrections = (system_sums - target_sums) / natoms.unsqueeze(1)
-
-    out_emb[:, 0, start_idx:end_idx] = channels_to_balance - corrections[batch]
     return out_emb
 
 
@@ -362,6 +369,7 @@ class eSCNMDBackbone(nn.Module, MOLEInterface):
         neighbor_cache_max_bytes: int | None = None,
         compact_angular_weights: bool = False,
         radial_layer_group_size: int | None = None,
+        activation_checkpoint_chunk_size: int | None = None,
     ) -> None:
         super().__init__()
         self.max_num_elements = max_num_elements
@@ -416,9 +424,12 @@ class eSCNMDBackbone(nn.Module, MOLEInterface):
         self.graph_edge_order = graph_edge_order
         self._neighbor_cache = None
 
-        activation_checkpoint_chunk_size = None
-        if activation_checkpointing:
-            # The size of edge blocks to use in activation checkpointing
+        activation_checkpoint_chunk_size = validate_checkpoint_chunk_size(
+            activation_checkpoint_chunk_size
+        )
+        if not activation_checkpointing:
+            activation_checkpoint_chunk_size = None
+        elif activation_checkpoint_chunk_size is None:
             activation_checkpoint_chunk_size = (
                 ESCNMD_DEFAULT_EDGE_ACTIVATION_CHECKPOINT_CHUNK_SIZE
             )
@@ -598,18 +609,14 @@ class eSCNMDBackbone(nn.Module, MOLEInterface):
                 ),
                 dim=-1,
             )
-            sums = selected.new_zeros((len(natoms), charge_width + spin_width))
-            sums.index_add_(0, batch, selected)
-            if gp_utils.initialized():
-                sums = gp_utils.all_reduce_sum_with_grad(sums)
             targets = torch.cat(
                 (
                     charge[:, None].expand(-1, charge_width),
-                    (spin - 1)[:, None].expand(-1, spin_width),
+                    (spin.double() - 1)[:, None].expand(-1, spin_width),
                 ),
                 dim=-1,
             )
-            balanced = selected - ((sums - targets) / natoms[:, None])[batch]
+            balanced = _balance_channel_values(selected, targets, natoms, batch)
             output = x_message_prime.clone()
             output[:, 0, charge_slice], output[:, 0, spin_slice] = balanced.split(
                 (charge_width, spin_width), dim=-1
@@ -755,6 +762,11 @@ class eSCNMDBackbone(nn.Module, MOLEInterface):
                 node_partition.numel() > 0
             ), "Looks like there are no atoms in this graph parallel partition. Cannot proceed"
 
+        needs_strain = (
+            "stress" in data_dict.get("_resolved_requested_properties", ())
+            and not self.regress_config.direct_stress
+        )
+        stress_risk = None
         if self.otf_graph:
             pbc = None
             if self.always_use_pbc:
@@ -792,6 +804,15 @@ class eSCNMDBackbone(nn.Module, MOLEInterface):
                 node_partition=node_partition,
                 neighbor_cache=getattr(self, "_neighbor_cache", None),
                 graph_search_method=getattr(self, "graph_search_method", "cell"),
+                # Random edge frames attach to edges in traversal order.
+                # Preserve seeded upstream training on bounded, ordinary cells.
+                preserve_cell_order=(
+                    getattr(self, "training", False)
+                    and torch.are_deterministic_algorithms_enabled()
+                    and getattr(self, "graph_edge_order", "original") == "original"
+                    and getattr(self, "graph_search_method", "cell") == "cell"
+                    and getattr(self, "_neighbor_cache", None) is None
+                ),
             )
         else:
             # this assume edge_index is provided
@@ -812,14 +833,41 @@ class eSCNMDBackbone(nn.Module, MOLEInterface):
                 edges, cells, counts = filter_edges_by_node_partition(
                     node_partition, edges, cells, counts, len(data_dict["pos"])
                 )
+            wide_images = None
+            if needs_strain and node_partition is None:
+                wide_images, stress_risk = stress_geometry_risks(
+                    data_dict["pos"],
+                    data_dict["cell"],
+                    data_dict["batch"],
+                    edges,
+                    cells,
+                )
             vectors, _ = external_edge_geometry(
-                data_dict["pos"], edges, data_dict["cell"], cells, counts
+                data_dict["pos"],
+                edges,
+                data_dict["cell"],
+                cells,
+                counts,
+                _wide_images=wide_images,
             )
             graph_dict = {
                 "edge_index": edges,
                 "edge_distance": vectors.norm(dim=-1),
                 "edge_distance_vec": vectors,
             }
+
+        if needs_strain:
+            strain = edge_strain_for_stress(
+                graph_dict,
+                data_dict["pos"],
+                data_dict["cell"],
+                data_dict["batch"],
+                cell_offsets=None if self.otf_graph else data_dict["cell_offsets"],
+                stress_risk=stress_risk,
+                selective=node_partition is None,
+            )
+            if strain is not None:
+                graph_dict["edge_strain"] = strain
 
         if getattr(self, "graph_edge_order", "original") == "spatial":
             if gp_utils.initialized():
@@ -1029,6 +1077,30 @@ class eSCNMDBackbone(nn.Module, MOLEInterface):
         # Update spherical node embeddings
         ###############################################################
 
+        message_edges = graph_dict["edge_index"]
+        message_target = data_dict["scatter_target"]
+        if (
+            message_edges.device.type == "xpu"
+            and self.otf_graph
+            and not self.training
+            and not gp_utils.initialized()
+            and getattr(self.backend, "supports_residual_scatter", False)
+        ):
+            from fairchem.core.models.uma.nn.wigner_topology import (
+                _POLICY,
+                prepare_topology,
+            )
+
+            policy = _POLICY.get()
+            if policy is not None and policy[0] == "shared":
+                from fairchem.core.models.uma.nn.portable_wigner import (
+                    _compiled_wigner_enabled,
+                )
+
+                if _compiled_wigner_enabled(self.sphere_channels, x_message, wigner):
+                    message_edges = prepare_topology(message_edges, x_message.shape[0])
+                    message_target = message_edges[1]
+
         # Get edge embeddings for each layer
         # General backend: raw x_edge (rad_func computed inside SO2_Convolution)
         # Fast backends: precomputed radials
@@ -1043,6 +1115,7 @@ class eSCNMDBackbone(nn.Module, MOLEInterface):
                         radial_group = self.backend.get_layer_radial_emb(
                             x_edge,
                             self,
+                            edge_distance=graph_dict["edge_distance"],
                             distance_features=edge_distance_embedding,
                             source_indices=source_indices,
                             target_indices=target_indices,
@@ -1056,14 +1129,14 @@ class eSCNMDBackbone(nn.Module, MOLEInterface):
                 x_message = self.blocks[i](
                     x_message,
                     layer_radial,
-                    graph_dict["edge_index"],
+                    message_edges,
                     wigner,
                     wigner_inv_envelope,
                     total_atoms_across_gp_ranks=data_dict["atomic_numbers_full"].shape[
                         0
                     ],
                     sys_node_embedding=sys_node_embedding,
-                    scatter_target=data_dict["scatter_target"],
+                    scatter_target=message_target,
                     gp_ctx=gp_ctx,
                 )
                 # balance any channels requested
@@ -1081,6 +1154,8 @@ class eSCNMDBackbone(nn.Module, MOLEInterface):
             "node_embedding": x_message,
             "batch": data_dict["batch"],
         }
+        if "edge_strain" in graph_dict:
+            out["edge_strain"] = graph_dict["edge_strain"]
         return out
 
     @property
@@ -1126,6 +1201,10 @@ class eSCNMDBackbone(nn.Module, MOLEInterface):
 
         if settings.activation_checkpointing is not None:
             overrides["activation_checkpointing"] = settings.activation_checkpointing
+        if settings.activation_checkpoint_chunk_size is not None:
+            overrides["activation_checkpoint_chunk_size"] = (
+                settings.activation_checkpoint_chunk_size
+            )
         if settings.edge_chunk_size is not None:
             overrides["edge_chunk_size"] = settings.edge_chunk_size
         if settings.external_graph_gen is not None:
@@ -1286,9 +1365,14 @@ class MLP_EFS_Head(nn.Module, HeadInterface):
         self.regress_config = backbone.regress_config
         self.requested_properties = getattr(backbone, "requested_properties", None)
 
+    @supports_graph_retention
     @conditional_grad(torch.enable_grad())
     def forward(
-        self, data: AtomicData, emb: dict[str, torch.Tensor]
+        self,
+        data: AtomicData,
+        emb: dict[str, torch.Tensor],
+        *,
+        retain_graph: bool = False,
     ) -> dict[str, torch.Tensor]:
         requested = resolve_requested_properties(
             self.regress_config,
@@ -1347,12 +1431,19 @@ class MLP_EFS_Head(nn.Module, HeadInterface):
                 data["cell"],
                 batch=data["batch_full"],  # use batch_full to work with GP reduction
                 training=create_graph,
+                retain_graph=retain_graph,
+                edge_strain=emb.get("edge_strain"),
             )
             emit("stress", stress)
         elif (
             "forces" in requested or curvature
         ) and not self.regress_config.direct_forces:
-            forces = compute_forces(energy_part, data["pos"], training=create_graph)
+            forces = compute_forces(
+                energy_part,
+                data["pos"],
+                training=create_graph,
+                retain_graph=retain_graph,
+            )
         else:
             forces = None
 
@@ -1369,7 +1460,7 @@ class MLP_EFS_Head(nn.Module, HeadInterface):
                 data["pos"],
                 vector.reshape_as(data["pos"]),
                 training=self.training,
-                retain_graph=self.training or "hessian" in requested,
+                retain_graph=retain_graph or self.training or "hessian" in requested,
             )
             emit("hessian_vector_product", hvp)
         if "hessian" in requested:
@@ -1379,6 +1470,7 @@ class MLP_EFS_Head(nn.Module, HeadInterface):
                 vmap=self.regress_config.hessian_vmap,
                 training=self.training,
                 chunk_size=self.regress_config.hessian_chunk_size,
+                retain_graph=retain_graph,
             )
             emit("hessian", hessian)
 

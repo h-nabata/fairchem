@@ -14,6 +14,7 @@ from typing import ClassVar
 import numpy as np
 import pytest
 import torch
+from ase import Atoms
 from ase.build import molecule
 from ase.calculators.lj import LennardJones
 from ase.calculators.mixing import SumCalculator
@@ -28,7 +29,10 @@ from fairchem.core.calculate.ase_calculator import (
     FormationEnergyCalculator,
     pretrained_mlip,
 )
-from fairchem.core.units.mlip_unit.api.inference import InferenceSettings
+from fairchem.core.units.mlip_unit.api.inference import (
+    InferenceSettings,
+    validate_uma_atoms_data,
+)
 
 
 class BufferPredictor:
@@ -98,6 +102,20 @@ def test_metadata_arrays_and_nested_mutation_do_not_contaminate_cache():
     atoms.info["charge"] = 1
     before = atoms.calc.results["energy"]
     assert atoms.get_potential_energy() == pytest.approx(before + 1)
+
+
+@pytest.mark.parametrize(("field", "invalid"), [("charge", False), ("spin", 1.0)])
+def test_cached_result_revalidates_charge_and_spin_types(field, invalid):
+    predictor = BufferPredictor()
+    predictor.validate_atoms_data = validate_uma_atoms_data
+    atoms = _atoms()
+    atoms.calc = FAIRChemCalculator(predictor, task_name="omol")
+    energy = atoms.get_potential_energy()
+    atoms.info[field] = invalid
+    with pytest.raises(TypeError, match=f"Invalid type for {field}"):
+        atoms.get_potential_energy()
+    atoms.info[field] = int(invalid)
+    assert atoms.get_potential_energy() == energy
 
 
 @pytest.mark.parametrize("formation", [False, True])
@@ -451,3 +469,129 @@ def test_undefined_molecular_stress_never_cached(request_aware):
     assert "stress" not in atoms.calc.results
     with pytest.raises(ValueError, match="finite nonzero volume"):
         atoms.get_stress()
+
+
+def test_molecular_md_predicts_once_per_geometry(tmp_path):
+    import pyarrow.parquet as pq
+
+    from fairchem.core.components.calculate import MDRunner, VelocityVerletThermostat
+
+    predictor = BufferPredictor()
+    atoms = _atoms()
+    atoms.set_cell([0, 0, 0])
+    atoms.info["sid"] = ["water"]
+    runner = MDRunner(
+        FAIRChemCalculator(predictor, "omol"),
+        VelocityVerletThermostat(),
+        atoms,
+        steps=3,
+        log_interval=1,
+        checkpoint_interval=2,
+    )
+    runner._job_config = SimpleNamespace(
+        metadata=SimpleNamespace(
+            results_dir=tmp_path, preemption_checkpoint_dir=tmp_path / "cp"
+        )
+    )
+    runner.calculate()
+    rows = pq.read_table(tmp_path / "trajectory.parquet").to_pylist()
+    assert [row["step"] for row in rows] == [0, 1, 2, 3]
+    assert all(
+        row["energy"] is not None
+        and row["forces"] is not None
+        and row["pressure"] is None
+        and row["sid"] == "water"
+        for row in rows
+    )
+    assert predictor.calls == 4
+
+
+def test_bfloat16_predictions_can_be_read_by_ase():
+    predictor = BufferPredictor()
+    forces = torch.tensor(
+        [[1.125, 0.375, -0.5], [2.0, 0.25, -1.0], [4.0, 0.0, 0.125]],
+        dtype=torch.bfloat16,
+    )
+    predictor.override["forces"] = forces
+    atoms = _atoms()
+    atoms.calc = FAIRChemCalculator(predictor, "omol")
+    np.testing.assert_array_equal(atoms.get_forces(), forces.float().numpy())
+
+
+def test_multiplicity_reaches_uma_without_stale_aliases():
+    from fairchem.core.components.calculate.simulation_tools.trajectory import (
+        TrajectoryFrame,
+    )
+    from fairchem.core.datasets.atomic_data import AtomicData
+
+    predictor = BufferPredictor()
+    predictor.validate_atoms_data = validate_uma_atoms_data
+    predictor.predict = lambda data, requested_properties: {"energy": data.spin.float()}
+    atoms = _atoms()
+    del atoms.info["spin"]
+    atoms.info["spin_multiplicity"] = np.int64(3)
+    atoms.calc = FAIRChemCalculator(predictor, "omol")
+    assert atoms.get_potential_energy() == 3
+    assert "spin" not in atoms.info
+    assert TrajectoryFrame.from_atoms(atoms.copy(), 0).spin == 3
+    atoms.info["spin_multiplicity"] = 5
+    assert atoms.get_potential_energy() == 5
+    for key in ("spin_multiplicity", "spin"):
+        assert AtomicData.from_ase(atoms, r_data_keys=[key]).spin.item() == 5
+    atoms.info["spin"] = 5
+    assert atoms.get_potential_energy() == 5
+    atoms.info["spin_multiplicity"] = 5.0
+    with pytest.raises(TypeError, match="spin_multiplicity"):
+        atoms.get_potential_energy()
+    atoms.info["spin_multiplicity"] = 3
+    with pytest.raises(ValueError, match="Conflicting spin multiplicity"):
+        atoms.get_potential_energy()
+    with pytest.raises(ValueError, match="Conflicting spin multiplicity"):
+        AtomicData.from_ase(atoms, r_data_keys=["spin"])
+
+
+def test_omol_defaults_do_not_conflict_with_subsequent_triplet():
+    predictor = BufferPredictor()
+    predictor.validate_atoms_data = validate_uma_atoms_data
+    seen = []
+
+    def energy(data, requested_properties):
+        seen.append((data.charge.item(), data.spin.item()))
+        return {"energy": data.spin.float()}
+
+    predictor.predict = energy
+    atoms = _atoms()
+    atoms.info.clear()
+    atoms.calc = FAIRChemCalculator(predictor, "omol")
+    assert atoms.get_potential_energy() == 1
+    assert atoms.get_potential_energy() == 1
+    assert not atoms.info
+    atoms.info["spin_multiplicity"] = 3
+    assert atoms.get_potential_energy() == 3
+    assert atoms.get_potential_energy() == 3
+    assert seen == [(0, 1), (0, 3)]
+    assert atoms.info == {"spin_multiplicity": 3}
+    atoms.info["spin"] = 1
+    with pytest.raises(ValueError, match="Conflicting spin multiplicity"):
+        atoms.get_potential_energy()
+
+
+def test_validation_owns_nested_info_on_ase_subclasses():
+    class ShallowInfoAtoms(Atoms):
+        def copy(self):
+            result = super().copy()
+            result.info = self.info.copy()
+            return result
+
+    def validate(atoms, task_name):
+        atoms.info["job"]["labels"].append("checked")
+        validate_uma_atoms_data(atoms, task_name)
+
+    predictor = BufferPredictor()
+    predictor.validate_atoms_data = validate
+    atoms = ShallowInfoAtoms(_atoms())
+    atoms.info["job"] = {"labels": ["input"]}
+    atoms.calc = FAIRChemCalculator(predictor, "omol")
+    atoms.get_potential_energy()
+    assert atoms.info["job"]["labels"] == ["input"]
+    assert atoms.calc.atoms.info["job"]["labels"] == ["input"]

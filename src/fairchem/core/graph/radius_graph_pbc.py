@@ -15,6 +15,11 @@ from types import SimpleNamespace
 import numpy as np
 import torch
 
+from fairchem.core.graph.geometry import (
+    WIDE_TRANSLATION_SCALE,
+    needs_wide_image_math,
+    wide_image_device,
+)
 from fairchem.core.graph.portable_search import (
     _borrow_integer_cartesian_table,
     alternative_candidates,
@@ -59,11 +64,8 @@ def sum_partitions(x: torch.Tensor, partition_idxs: torch.Tensor) -> torch.Tenso
 def get_counts(x: torch.Tensor, length: int):
     dtype = x.dtype
     device = x.device
-    return torch.zeros(length, device=device, dtype=dtype).scatter_reduce(
-        dim=0,
-        index=x,
-        src=torch.ones(x.shape[0], device=device, dtype=dtype),
-        reduce="sum",
+    return torch.zeros(length, device=device, dtype=dtype).scatter_add_(
+        0, x, torch.ones((), device=device, dtype=dtype).expand_as(x)
     )
 
 
@@ -89,6 +91,8 @@ def get_max_neighbors_mask(
     max_num_neighbors_threshold,
     degeneracy_tolerance: float = 0.01,
     enforce_max_strictly: bool = False,
+    *,
+    _atom_count: int | None = None,
 ):
     """
     Strict selection retains up to k nearest neighbors. The historical
@@ -108,7 +112,9 @@ def get_max_neighbors_mask(
     """
 
     device = natoms.device
-    num_atoms = natoms.sum()
+    # v2 has validated the total against the position shape. Reading the
+    # reduction back for an allocation would serialize the device queue.
+    num_atoms = natoms.sum() if _atom_count is None else _atom_count
 
     # Get number of neighbors
     num_neighbors = get_counts(index, num_atoms)
@@ -193,37 +199,50 @@ def get_max_neighbors_mask(
 
 
 def complete_periodic_cell(cell, flags):
-    """Complete only undefined nonperiodic axes for lattice searches."""
+    """Choose orthogonal vacuum directions for searches in a periodic subspace.
+
+    Only translations along flagged axes can contribute neighbors. Including
+    a nearly parallel vacuum vector in the reciprocal basis can otherwise
+    inflate the number of trial images arbitrarily.
+    """
     flags = flags.expand(len(cell), -1)
-    volume = (cell[:, 0] * torch.cross(cell[:, 1], cell[:, 2], dim=-1)).sum(-1)
-    incomplete = flags.any(-1) & (volume == 0)
-    if not bool(incomplete.any()):
+    partial = flags.any(-1) & ~flags.all(-1)
+    if not bool(partial.any()):
+        return cell
+    # Keep existing orthogonal vacuum rows (and their lengths). No completion
+    # is necessary for the usual nonzero diagonal slab or wire cell.
+    if bool((cell == torch.diag_embed(cell.diagonal(dim1=-2, dim2=-1))).all()) and bool(
+        (cell.diagonal(dim1=-2, dim2=-1) != 0).all()
+    ):
         return cell
     completed = cell.clone()
-    for system in torch.where(incomplete)[0].tolist():
-        axes = torch.where(flags[system])[0].tolist()
-        missing = torch.where(~flags[system])[0].tolist()
-        basis = cell[system, axes]
-        if not missing or bool((basis.norm(dim=-1) == 0).any()):
-            raise ValueError(
-                "Periodic lattice vectors must span a nonsingular subspace"
-            )
+    for pattern in flags[partial].unique(dim=0).tolist():
+        axes = [i for i, periodic in enumerate(pattern) if periodic]
+        missing = [i for i, periodic in enumerate(pattern) if not periodic]
+        systems = (flags == flags.new_tensor(pattern)).all(-1).nonzero().flatten()
+        basis = cell[systems][:, axes]
         if len(axes) == 2:
-            normal = torch.cross(basis[0], basis[1], dim=0)
-            length = normal.norm()
-            if not bool(length > 0):
+            normal = torch.cross(basis[:, 0], basis[:, 1], dim=-1)
+            length = normal.norm(dim=-1, keepdim=True)
+            if bool((length == 0).any()):
                 raise ValueError(
                     "Periodic lattice vectors must span a nonsingular subspace"
                 )
-            completed[system, missing[0]] = normal / length
+            completed[systems, missing[0]] = normal / length
         else:
-            direction = basis[0] / basis[0].norm()
+            direction = basis[:, 0]
+            length = direction.norm(dim=-1, keepdim=True)
+            if bool((length == 0).any()):
+                raise ValueError(
+                    "Periodic lattice vectors must span a nonsingular subspace"
+                )
+            direction = direction / length
             pivot = torch.zeros_like(direction)
-            pivot[direction.abs().argmin()] = 1
-            normal = torch.cross(direction, pivot, dim=0)
-            normal = normal / normal.norm()
-            completed[system, missing[0]] = normal
-            completed[system, missing[1]] = torch.cross(direction, normal, dim=0)
+            pivot.scatter_(1, direction.abs().argmin(dim=-1, keepdim=True), 1)
+            normal = torch.cross(direction, pivot, dim=-1)
+            normal = normal / normal.norm(dim=-1, keepdim=True)
+            completed[systems, missing[0]] = normal
+            completed[systems, missing[1]] = torch.cross(direction, normal, dim=-1)
     return completed
 
 
@@ -233,11 +252,12 @@ def public_image_offsets(images, dtype):
     return converted if torch.equal(converted.long(), images) else images
 
 
-def periodic_search_frame(data, flags):
+def periodic_search_frame(data, flags, *, search_cell=None):
     """Return differentiable local positions, integer image IDs and reciprocal vectors."""
     cell = data.cell
     with torch.no_grad():
-        search_cell = complete_periodic_cell(cell, flags)
+        if search_cell is None:
+            search_cell = complete_periodic_cell(cell, flags)
         cross = torch.cross(search_cell.roll(-1, 1), search_cell.roll(-2, 1), dim=-1)
         volume = (search_cell[:, 0] * cross[:, 0]).sum(-1)
         periodic = flags.any(1)
@@ -254,19 +274,46 @@ def periodic_search_frame(data, flags):
         pos = data.pos.to(torch.promote_types(data.pos.dtype, cell.dtype))
         if len(cell) == 1:
             frac = pos @ reciprocal[0].T.to(pos)
-            fractional_images = torch.where(flags, frac.floor(), 0)
         else:
             frac = (reciprocal[batch].to(pos) @ pos.unsqueeze(-1)).squeeze(-1)
-            fractional_images = torch.where(
-                flags.expand(len(cell), -1)[batch], frac.floor(), 0
+        # Preserve the original [0, 1) frame and its edge ordering on ordinary
+        # cells. For a long lattice vector use the nearest origin so a small
+        # negative coordinate does not become a poorly resolved positive one.
+        long_axis = cell.detach().abs().amax(dim=-1) >= WIDE_TRANSLATION_SCALE
+        if len(cell) > 1:
+            long_axis = long_axis[batch]
+            flags_per_atom = flags.expand(len(cell), -1)[batch]
+        else:
+            flags_per_atom = flags
+        lower = frac.floor()
+        # If the subtracted fractional part rounds to exactly 1, the upper
+        # origin retains a representable residual that would otherwise vanish.
+        images = torch.where(long_axis, frac.round(), lower + (frac - lower == 1))
+        fractional_images = torch.where(flags_per_atom, images, 0)
+    pos = data.pos.to(torch.promote_types(data.pos.dtype, cell.dtype))
+    if pos.dtype in (torch.float32, torch.float64):
+        wide = (
+            needs_wide_image_math(fractional_images, cell)
+            if pos.dtype == torch.float32
+            else (fractional_images.abs() >= 2**62).any()
+        )
+        # Reuse the precision check's host read to recognize an unchanged
+        # frame. In-cell structures can use the original coordinates directly.
+        frame_kind = torch.where(wide, 2, fractional_images.any().to(torch.int8))
+        kind = int(frame_kind)
+        if kind == 0 and not (torch.is_grad_enabled() and cell.requires_grad):
+            return pos, fractional_images.long(), reciprocal
+        if kind == 2 and pos.dtype == torch.float64:
+            raise ValueError(
+                "Periodic image difference exceeds supported integer range"
             )
-    if pos.dtype == torch.float32 and bool((fractional_images.abs() >= 16384).any()):
+    else:
+        kind = 1
+    if kind == 2:
         # FP32 cannot reliably subtract large integer multiples of a nonbinary
         # lattice vector. Reduce only such unwrapped inputs in double. Xe devices
         # without FP64 can still run the model in FP32 after a CPU reduction.
-        device = (
-            pos.device if pos.device.type in {"cpu", "cuda"} else torch.device("cpu")
-        )
+        device = wide_image_device(pos.device)
         wide = SimpleNamespace(
             pos=data.pos.to(device=device, dtype=torch.float64),
             cell=cell.to(device=device, dtype=torch.float64),
@@ -275,10 +322,7 @@ def periodic_search_frame(data, flags):
         )
         local, exact_images, _ = periodic_search_frame(wide, flags.to(device))
         return local.to(pos), exact_images.to(pos.device), reciprocal
-    if pos.dtype == torch.float64 and bool((fractional_images.abs() >= 2**62).any()):
-        raise ValueError("Periodic image difference exceeds supported integer range")
     images = fractional_images.long()
-    pos = data.pos.to(torch.promote_types(data.pos.dtype, cell.dtype))
     if len(cell) == 1:
         pos = pos - images.to(pos) @ cell[0].to(pos)
     else:
@@ -309,7 +353,8 @@ def radius_graph_pbc(
         )
 
     device = data.pos.device
-    validate_graph_geometry(data)
+    if _frame is None:
+        validate_graph_geometry(data)
     batch_size = len(data.natoms)
     if not len(data.pos):
         return (
@@ -447,7 +492,7 @@ def radius_graph_pbc(
     return edge_index, unit_cell, num_neighbors_image
 
 
-def validate_graph_geometry(data):
+def validate_graph_geometry(data, *, _pbc_flags=None):
     """
     Reject invalid coordinates before they can silently disappear from a graph.
     """
@@ -500,11 +545,17 @@ def validate_graph_geometry(data):
                     "Graph batch must group atoms contiguously according to natoms",
                 )
             )
-    for passed, (_, message) in zip(
-        torch.stack([flag for flag, _ in checks]).tolist(), checks, strict=True
-    ):
+    # One host read serves both the validation errors and the v2 search
+    # decision. The full per-system flags still govern every physical image.
+    flags = [flag for flag, _ in checks]
+    if _pbc_flags is not None:
+        flags.append(_pbc_flags.any())
+    results = torch.stack(flags).tolist()
+    periodic = results.pop() if _pbc_flags is not None else None
+    for passed, (_, message) in zip(results, checks, strict=True):
         if not passed:
             raise ValueError(message)
+    return periodic
 
 
 def system_pbc_flags(data, pbc=None):
@@ -696,39 +747,24 @@ def _cell_candidates(
     grid_size = grid_max - grid_min + 1
     grid_length = grid_size[:, 0] * grid_size[:, 1] * grid_size[:, 2]
     # Offset between grids for each image
-    grid_offset = torch.cat(
-        [torch.tensor([0], device=device), torch.cumsum(grid_length, dim=0)], dim=0
-    )
-
-    num_grid_cells = torch.sum(grid_length)
+    grid_offset = torch.cat((grid_length.new_zeros(1), grid_length.cumsum(0)))
+    num_grid_cells = grid_offset[-1]
 
     # Subtract the minimum grid index so they are zero indexed
     source_atom_grid = source_atom_grid - grid_min[source_atom_image]
     target_atom_grid = target_atom_grid - grid_min[target_atom_image]
 
-    # Compute the grid id which is a combination of the grid indices in the x,y,z directions
-    # Grid id is x + y*grid_size[0] + z*grid_size[0]*grid_size[1] + offset
-    source_atom_grid_size = grid_size[source_atom_image]
-    source_atom_grid_offset = grid_offset[source_atom_image]
-    source_atom_grid_id = (
-        source_atom_grid[:, 0]
-        + source_atom_grid[:, 1] * source_atom_grid_size[:, 0]
-        + source_atom_grid[:, 2]
-        * source_atom_grid_size[:, 0]
-        * source_atom_grid_size[:, 1]
-    )
-    source_atom_grid_id = source_atom_grid_id + source_atom_grid_offset
+    def grid_ids(grid, size, systems):
+        x, y, z = grid.unbind(-1)
+        return x + size[:, 0] * (y + size[:, 1] * z) + grid_offset[systems]
 
-    target_atom_grid_size = grid_size[target_atom_image]
-    target_atom_grid_offset = grid_offset[target_atom_image]
-    target_atom_grid_id = (
-        target_atom_grid[:, 0]
-        + target_atom_grid[:, 1] * target_atom_grid_size[:, 0]
-        + target_atom_grid[:, 2]
-        * target_atom_grid_size[:, 0]
-        * target_atom_grid_size[:, 1]
+    source_atom_grid_id = grid_ids(
+        source_atom_grid, grid_size[source_atom_image], source_atom_image
     )
-    target_atom_grid_id = target_atom_grid_id + target_atom_grid_offset
+    target_atom_grid_size = grid_size[target_atom_image]
+    target_atom_grid_id = grid_ids(
+        target_atom_grid, target_atom_grid_size, target_atom_image
+    )
 
     # Keep only occupied cells. A dense [all cells, maximum occupancy]
     # table scales with vacuum volume and the densest cell in any system.
@@ -741,17 +777,10 @@ def _cell_candidates(
 
     # How many grid cells do we need to include in each direction given the search radius?
     padding_size = math.floor(radius / grid_resolution) + 1 if legacy_order else 2
-    num_padding_grid_cells = (
-        (2 * padding_size + 1) * (2 * padding_size + 1) * (2 * padding_size + 1)
+    padding_offsets = _borrow_integer_cartesian_table(
+        padding_size, padding_size, padding_size, device
     )
-
-    padding_offsets = (
-        _borrow_integer_cartesian_table(
-            padding_size, padding_size, padding_size, device
-        )
-        .unsqueeze(0)
-        .expand(batch_size, -1, -1)
-    )
+    num_padding_grid_cells = len(padding_offsets)
 
     strides = torch.stack(
         (
@@ -765,28 +794,36 @@ def _cell_candidates(
     cell_to_occupied = None
     if num_grid_cells <= 4 * len(source_atom_grid_id):
         cell_to_occupied = torch.full(
-            (num_grid_cells + 1,), -1, device=device, dtype=torch.long
+            (num_grid_cells + 1,),
+            len(occupied_grid_ids),
+            device=device,
+            dtype=torch.long,
         )
         cell_to_occupied[occupied_grid_ids] = torch.arange(
             len(occupied_grid_ids), device=device
+        )
+        # Missing and out-of-bounds stencil cells map to a zero count.
+        # Positive-count groups still reference the original occupied rows.
+        grid_cell_atom_count = torch.cat(
+            (grid_cell_atom_count, grid_cell_atom_count.new_zeros(1))
         )
     tile = max(1, _STENCIL_TILE // num_padding_grid_cells)
     source_parts, target_parts, squared_parts = [], [], []
     for start in range(0, len(target_atom_pos), tile):
         rows = slice(start, start + tile)
         systems = target_atom_image[rows]
-        grid_index = target_atom_grid[rows, None] + padding_offsets[systems]
+        grid_index = target_atom_grid[rows, None] + padding_offsets
         in_bounds = (
             (grid_index >= 0) & (grid_index < target_atom_grid_size[rows, None])
         ).all(-1)
         if not legacy_order:
             relative = target_grid_float[rows] - grid_min[systems]
-            delta = (grid_index - relative[:, None]).clamp_min(0) + (
-                relative[:, None] - grid_index - 1
-            ).clamp_min(0)
+            # Reuse the tile's distance buffer through the cutoff comparison.
+            delta = (grid_index - relative[:, None]).clamp_min_(0)
+            delta.add_((relative[:, None] - grid_index).sub_(1).clamp_min_(0))
             margin = 64 * torch.finfo(atom_pos.dtype).eps * (relative.abs() + 1)
-            nearest = (delta - margin[:, None]).clamp_min_(0) * grid_resolution
-            in_bounds &= nearest.square().sum(-1) <= radius * radius
+            delta.sub_(margin[:, None]).clamp_min_(0).mul_(grid_resolution)
+            in_bounds &= delta.square_().sum(-1) <= radius * radius
             del delta
         del grid_index
         keys = target_atom_grid_id[rows, None] + padding_ids[systems]
@@ -796,11 +833,12 @@ def _cell_candidates(
             occupied = torch.searchsorted(occupied_grid_ids, keys).clamp_max(
                 len(occupied_grid_ids) - 1
             )
+            counts = torch.where(
+                occupied_grid_ids[occupied] == keys, grid_cell_atom_count[occupied], 0
+            )
         else:
-            occupied = cell_to_occupied[keys].clamp_min(0)
-        counts = torch.where(
-            occupied_grid_ids[occupied] == keys, grid_cell_atom_count[occupied], 0
-        )
+            occupied = cell_to_occupied[keys]
+            counts = grid_cell_atom_count[occupied]
         ends = counts.cumsum(0)
         total = int(ends[-1])
         # Bound atom pairs even when one occupied bin contains a dense cluster.
@@ -825,9 +863,10 @@ def _cell_candidates(
             keep = squared <= radius * radius
             if not include_zero_distance:
                 keep &= squared != 0
-            source_parts.append(source[keep])
-            target_parts.append(target[keep])
-            squared_parts.append(squared[keep])
+            kept = keep.nonzero().flatten()
+            source_parts.append(source.index_select(0, kept))
+            target_parts.append(target.index_select(0, kept))
+            squared_parts.append(squared.index_select(0, kept))
     if not source_parts:
         empty = torch.empty(0, dtype=torch.long, device=device)
         return empty, empty, atom_pos.new_empty(0)
@@ -848,6 +887,7 @@ def radius_graph_pbc_v2(
     method: str = "cell",
     include_zero_distance: bool = False,
     _frame=None,
+    _preserve_cell_order: bool = False,
 ):
     radius, max_num_neighbors_threshold, enforce_max_neighbors_strictly = (
         validate_graph_parameters(
@@ -863,10 +903,14 @@ def radius_graph_pbc_v2(
     # explicit override (including always_use_pbc) must also control image
     # repetitions, not only the global warning/check flags.
     sys_pbc = system_pbc_flags(data, pbc)
-    pbc = sys_pbc.any(dim=0).tolist()
-
     device = data.pos.device
-    validate_graph_geometry(data)
+    # The internal frame carries the already checked periodicity decision.
+    # Its image tensor is absent only for a validated nonperiodic system.
+    periodic = (
+        validate_graph_geometry(data, _pbc_flags=sys_pbc)
+        if _frame is None
+        else _frame[1] is not None
+    )
     batch_size = len(data.natoms)
     node_partition = None
     if hasattr(data, "node_partition"):
@@ -897,7 +941,7 @@ def radius_graph_pbc_v2(
 
     atom_pos = data.pos
     image_numbers = None
-    if any(pbc):
+    if periodic:
         cell = data.cell
         atom_pos, image_numbers, reciprocal = (
             periodic_search_frame(data, sys_pbc) if _frame is None else _frame
@@ -936,7 +980,13 @@ def radius_graph_pbc_v2(
         target_atom_pos = atom_pos
         target_atom_image = data_batch_idxs
 
-    if any(pbc):
+    if _preserve_cell_order and method == "cell":
+        # The historical traversal sorts an unpruned atom/image cloud. Only
+        # opt into that scratch when it fits within one existing pair tile.
+        images = max(counts) if periodic else 1
+        legacy_order |= len(atom_pos) * images <= _CELL_PAIR_TILE
+
+    if periodic:
         source_atom_index, pbc_cell_index, source_atom_pos = source_cloud(
             atom_pos,
             target_atom_pos if method in ("all_pairs", "bvh") else atom_pos,
@@ -1047,13 +1097,14 @@ def radius_graph_pbc_v2(
         atom_distance=atom_distance_sqr,
         max_num_neighbors_threshold=max_num_neighbors_threshold,
         enforce_max_strictly=enforce_max_neighbors_strictly,
+        _atom_count=len(data.pos),
     )
     # The cap helper returns a broadcast scalar for under-cap graphs. Its
     # stride is host metadata, so this fast path requires no device readback.
     if max_num_neighbors_threshold > 0 and mask.stride(0) != 0:
         target_idx = target_idx[mask]
         source_atom_edge_index = source_atom_edge_index[mask]
-    if any(pbc):
+    if periodic:
         source_idx = source_atom_index[source_atom_edge_index]
         source_cell = unit_cell[pbc_cell_index[source_atom_edge_index]].long() + (
             image_numbers[target_idx] - image_numbers[source_idx]

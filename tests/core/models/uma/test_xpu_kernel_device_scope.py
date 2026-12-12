@@ -122,6 +122,7 @@ def test_native_xpu1_kernels_with_xpu0_current(monkeypatch, operation):
     from fairchem.core.models.uma.nn import portable_wigner as reference
     from fairchem.core.models.uma.nn import xpu_radial_kernels as radial
     from fairchem.core.models.uma.nn import xpu_wigner_kernels as wigner
+    from fairchem.core.models.uma.nn.unified_radial import RadialProjection
 
     monkeypatch.setenv("FAIRCHEM_XPU_FUSED_KERNELS", "1")
     monkeypatch.setenv("TRITON_INTEL_FAST_MATH", "0")
@@ -156,7 +157,7 @@ def test_native_xpu1_kernels_with_xpu0_current(monkeypatch, operation):
             actual = wigner.FusedProjectedProducer.apply(
                 x, index, rotation, hidden, weight, bias, 4
             )
-            projection = reference.RadialProjection(hidden, weight, bias)
+            projection = RadialProjection(hidden, weight, bias)
             expected = reference.producer_projected_reference(
                 x, index, rotation, projection, 4
             )

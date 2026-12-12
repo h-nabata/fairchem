@@ -50,6 +50,7 @@ train_dataloader:
   num_workers: 0
   collate_fn:
     _target_: fairchem.core.units.mlip_unit.mlip_unit.mt_collater_adapter
+    request_task_properties: true
     tasks: ${data.tasks_list}
 
 val_dataset:
@@ -70,6 +71,7 @@ eval_dataloader:
   num_workers: 0
   collate_fn:
     _target_: fairchem.core.units.mlip_unit.mlip_unit.mt_collater_adapter
+    request_task_properties: true
     tasks: ${data.tasks_list}
 
 runner:

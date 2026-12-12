@@ -443,8 +443,17 @@ def test_remote_validation_rechecks_mutations_and_owns_returned_metadata():
     unit = BatchServerPredictUnit(
         SimpleNamespace(validate_atoms_data=SimpleNamespace(remote=validate))
     )
+    original = [1, 2]
     atoms = Atoms("H")
+    atoms.info["labels"] = original
     unit.validate_atoms_data(atoms, "omol")
+    assert atoms.info["labels"] is original
+    fresh = Atoms("H")
+    other_labels = list(original)
+    fresh.info["labels"] = other_labels
+    unit.validate_atoms_data(fresh, "omol")
+    assert fresh.info["labels"] is other_labels
+    assert fresh.info["spin"] == 1
     unit.validate_atoms_data(atoms, "omol")
     assert len(calls) == 1
     atoms.info["charge"] = "invalid"
@@ -581,3 +590,43 @@ def test_owned_batch_reuses_only_forward_inputs_and_public_prediction_owns_data(
     assert preparation.pos.data_ptr() != data.pos.data_ptr()
     assert forward.pos.data_ptr() == data.pos.data_ptr()
     assert forward.dataset is not data.dataset
+
+
+def test_remote_ase_defaults_are_reused_for_changed_geometry():
+    from fairchem.core.calculate.ase_calculator import FAIRChemCalculator
+
+    validations = []
+    predictions = []
+
+    def validate(info, task, spec=None):
+        validations.append(copy.deepcopy(info))
+        validate_uma_atoms_data(SimpleNamespace(info=info), task)
+        return SimpleNamespace(result=lambda **kwargs: info)
+
+    def predict(data, **kwargs):
+        value = data.pos.square().sum() + data.spin[0]
+        predictions.append(data.spin.item())
+        return SimpleNamespace(result=lambda **kwargs: {"energy": value.reshape(1)})
+
+    unit = BatchServerPredictUnit(
+        SimpleNamespace(
+            validate_atoms_data=SimpleNamespace(remote=validate), remote=predict
+        )
+    )
+    unit.dataset_to_tasks = {"omol": [SimpleNamespace(property="energy")]}
+    unit.inference_settings = InferenceSettings()
+    unit.graph_settings = {}
+    atoms = Atoms("H2", positions=[[0, 0, 0], [1, 0, 0]])
+    atoms.calc = FAIRChemCalculator(unit, "omol")
+    assert atoms.get_potential_energy() == 2
+    atoms.positions[1, 0] = 2
+    assert atoms.get_potential_energy() == 5
+    assert validations == [{}]
+    assert not atoms.info
+    atoms.info["spin_multiplicity"] = 3
+    assert atoms.get_potential_energy() == 7
+    atoms.positions[1, 0] = 3
+    assert atoms.get_potential_energy() == 12
+    assert predictions == [1, 1, 3, 3]
+    assert validations == [{}, {"spin_multiplicity": 3}]
+    assert atoms.info == {"spin_multiplicity": 3}

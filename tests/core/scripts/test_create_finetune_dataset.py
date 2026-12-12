@@ -10,6 +10,7 @@ from __future__ import annotations
 import os
 import random
 import subprocess
+import sys
 import tempfile
 
 import numpy as np
@@ -20,6 +21,8 @@ from ase import Atoms
 from ase.build import bulk, molecule
 from ase.calculators.singlepoint import SinglePointCalculator
 from ase.io import write
+from hydra import compose, initialize_config_dir
+from hydra.utils import instantiate
 from sklearn.model_selection import train_test_split
 
 from fairchem.core.calculate.ase_calculator import FAIRChemCalculator
@@ -245,6 +248,87 @@ def test_create_finetune_dataset(type, random_state):
         assert os.path.exists(
             os.path.join(tmpdirname, "dataset", "val", "data.0000.aselmdb")
         )
+
+
+@pytest.mark.parametrize(
+    "mode,accepted", [("e", [0, 1, 2]), ("ef", [1, 2]), ("efs", [2])]
+)
+def test_mixed_labels_match_requested_finetune_tasks(tmp_path, mode, accepted):
+    output = tmp_path / "output"
+    for split, offset in (("train", 0), ("val", 10)):
+        source = tmp_path / split
+        source.mkdir()
+        frames = []
+        for index in range(3):
+            atoms = Atoms("Al") if index == 0 else bulk("Al")
+            atoms.info["charge"] = -1
+            atoms.info["spin" if index == 1 else "spin_multiplicity"] = 2
+            labels = {"energy": float(offset + index)}
+            if index >= 1:
+                labels["forces"] = np.full((1, 3), index, dtype=float)
+            if index == 2:
+                labels["stress"] = np.arange(6, dtype=float)
+            atoms.calc = SinglePointCalculator(atoms, **labels)
+            frames.append(atoms)
+        write(source / "samples.traj", frames)
+    subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "fairchem.core.scripts.create_uma_finetune_dataset",
+            "--train-dir",
+            str(tmp_path / "train"),
+            "--val-dir",
+            str(tmp_path / "val"),
+            "--output-dir",
+            str(output),
+            "--num-workers",
+            "1",
+            "--uma-task",
+            "omol",
+            "--regression-tasks",
+            mode,
+        ],
+        check=True,
+    )
+
+    with initialize_config_dir(config_dir=str(output), version_base=None):
+        cfg = compose(config_name="uma_sm_finetune_template")
+    assert cfg.data.elem_refs[13] == pytest.approx(np.mean(accepted))
+    expected_rms = np.sqrt(np.mean(np.square(accepted))) if "f" in mode else 1.0
+    assert cfg.data.normalizer_rmsd == pytest.approx(expected_rms)
+    for split, loader_cfg, offset in (
+        ("train", cfg.train_dataloader, 0),
+        ("val", cfg.eval_dataloader, 10),
+    ):
+        stored = AseDBDataset({"src": str(output / split)})
+        assert len(stored) == len(accepted)
+        for i, original in enumerate(accepted):
+            stored_atoms = stored.get_atoms(i)
+            assert (
+                stored_atoms.info["spin" if original == 1 else "spin_multiplicity"] == 2
+            )
+            labels = stored_atoms.calc.results
+            assert ("forces" in labels) == (original >= 1)
+            assert ("stress" in labels) == (original == 2)
+        del stored
+        data = instantiate(loader_cfg.dataset)
+        collate = instantiate(loader_cfg.collate_fn)
+        rows = [data[i] for i in range(len(data))]
+        assert sorted(row.energy.item() for row in rows) == [
+            offset + i for i in accepted
+        ]
+        for ordered in (rows, rows[::-1]):
+            batch = collate(ordered)
+            assert batch.energy.tolist() == [row.energy.item() for row in ordered]
+            assert batch.charge.tolist() == [-1] * len(rows)
+            assert batch.spin.tolist() == [2] * len(rows)
+            assert ("forces" in batch) == ("f" in mode)
+            assert ("stress" in batch) == ("s" in mode)
+            if "f" in mode:
+                assert batch.forces.shape == (len(rows), 3)
+            if "s" in mode:
+                assert batch.stress.shape == (len(rows), 9)
 
 
 def test_write_ase_db_preserves_charge_and_spin(tmp_path):
