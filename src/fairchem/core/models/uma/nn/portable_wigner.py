@@ -586,8 +586,17 @@ def producer_projected(x, edge_index, wigner, radial, channels):
     return producer_projected_reference(x, edge_index, wigner, radial, channels)
 
 
-def consumer(g0, g1, g2, wigner, target, num_nodes, channels, residual=None):
+def consumer(
+    g0, g1, g2, wigner, target, num_nodes, channels, residual=None, *, _from_edges=False
+):
     wigner = compact_wigner(wigner)
+    index = target
+    if _from_edges:
+        if target.ndim != 2 or target.shape[0] != 2:
+            raise ValueError("expected edge indices [2, E]")
+        # The fallback paths take a vector. Keep the carrier intact for
+        # compiled scatter rather than relying on the aliasing of this view.
+        target = target[1]
     edges = target.numel()
     if (
         channels <= 0
@@ -607,9 +616,7 @@ def consumer(g0, g1, g2, wigner, target, num_nodes, channels, residual=None):
     if residual_compatible and _compiled_wigner_enabled(channels, g0, g1, g2, wigner):
         from fairchem.core.models.uma.nn.xpu_compiled_consumer import scatter
 
-        reduced = scatter(
-            g0, g1, g2, wigner, target, num_nodes, channels, _wigner_fma()
-        )
+        reduced = scatter(g0, g1, g2, wigner, index, num_nodes, channels, _wigner_fma())
         return reduced if residual is None else reduced + residual
     if (
         edges

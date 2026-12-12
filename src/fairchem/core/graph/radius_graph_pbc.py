@@ -93,6 +93,7 @@ def get_max_neighbors_mask(
     enforce_max_strictly: bool = False,
     *,
     _atom_count: int | None = None,
+    _source_count: int | None = None,
 ):
     """
     Strict selection retains up to k nearest neighbors. The historical
@@ -116,11 +117,19 @@ def get_max_neighbors_mask(
     # reduction back for an allocation would serialize the device queue.
     num_atoms = natoms.sum() if _atom_count is None else _atom_count
 
-    # Get number of neighbors
+    # Every candidate source (including its image) occurs at most once per
+    # target in the v2 search. If the entire cloud fits, no degree can exceed
+    # the cap. In a single system the number of edges is also the total count.
+    fits = max_num_neighbors_threshold <= 0 or (
+        _source_count is not None and _source_count <= max_num_neighbors_threshold
+    )
+    if fits and _source_count is not None and len(natoms) == 1:
+        return torch.ones(1, dtype=torch.bool, device=device).expand_as(
+            index
+        ), index.new_full((1,), len(index))
     num_neighbors = get_counts(index, num_atoms)
-
     image_indptr = torch.cat((natoms.new_zeros(1), natoms.cumsum(0)))
-    if max_num_neighbors_threshold <= 0 or not len(num_neighbors):
+    if fits or not len(num_neighbors):
         return torch.ones(1, dtype=torch.bool, device=device).expand_as(
             index
         ), sum_partitions(num_neighbors, image_indptr)
@@ -261,11 +270,10 @@ def periodic_search_frame(data, flags, *, search_cell=None):
         cross = torch.cross(search_cell.roll(-1, 1), search_cell.roll(-2, 1), dim=-1)
         volume = (search_cell[:, 0] * cross[:, 0]).sum(-1)
         periodic = flags.any(1)
-        if bool((periodic & ((volume == 0) | ~volume.isfinite())).any()):
-            raise ValueError(
-                "Periodic graph generation requires a nonsingular finite-volume cell"
-            )
-        reciprocal = cross / torch.where(periodic, volume, 1)[:, None, None]
+        valid = (volume != 0) & volume.isfinite()
+        invalid = (periodic & ~valid).any()
+        # Substitute a safe divisor until the precision decision below.
+        reciprocal = cross / torch.where(periodic & valid, volume, 1)[:, None, None]
         batch = getattr(data, "batch", None)
         if batch is None and len(cell) > 1:
             batch = torch.arange(len(cell), device=cell.device).repeat_interleave(
@@ -300,16 +308,20 @@ def periodic_search_frame(data, flags, *, search_cell=None):
         # Reuse the precision check's host read to recognize an unchanged
         # frame. In-cell structures can use the original coordinates directly.
         frame_kind = torch.where(wide, 2, fractional_images.any().to(torch.int8))
-        kind = int(frame_kind)
-        if kind == 0 and not (torch.is_grad_enabled() and cell.requires_grad):
-            return pos, fractional_images.long(), reciprocal
-        if kind == 2 and pos.dtype == torch.float64:
+        kind = int(torch.where(invalid, 3, frame_kind))
+    else:
+        kind = 3 if bool(invalid) else 1
+    if kind == 3:
+        raise ValueError(
+            "Periodic graph generation requires a nonsingular finite-volume cell"
+        )
+    if kind == 0 and not (torch.is_grad_enabled() and cell.requires_grad):
+        return pos, fractional_images.long(), reciprocal
+    if kind == 2:
+        if pos.dtype == torch.float64:
             raise ValueError(
                 "Periodic image difference exceeds supported integer range"
             )
-    else:
-        kind = 1
-    if kind == 2:
         # FP32 cannot reliably subtract large integer multiples of a nonbinary
         # lattice vector. Reduce only such unwrapped inputs in double. Xe devices
         # without FP64 can still run the model in FP32 after a CPU reduction.
@@ -533,8 +545,9 @@ def validate_graph_geometry(data, *, _pbc_flags=None):
         checks.append((in_range, "Graph batch contains an out-of-range system index"))
         # With monotone IDs, checking both endpoints of every nonempty
         # segment validates exact counts. Clamp invalid offsets until reported.
-        ends = natoms.cumsum(0)
-        if len(batch):
+        # A validated single-system index can only be all zeros.
+        if len(batch) and len(natoms) > 1:
+            ends = natoms.cumsum(0)
             ids = torch.arange(len(natoms), device=batch.device)
             start_id = batch[(ends - natoms).clamp(0, len(batch) - 1)]
             end_id = batch[(ends - 1).clamp(0, len(batch) - 1)]
@@ -674,6 +687,7 @@ def _image_counts(repetitions):
     return counts
 
 
+_DENSE_GRID_RATIO = 4
 _STENCIL_TILE = 262144
 _CELL_PAIR_TILE = 32768
 
@@ -697,6 +711,12 @@ def _cell_candidates(
     # more computationally efficient. The resolution of the grid
     # is grid_resolution.
 
+    # One validated system needs only a broadcast, not a gather per atom.
+    def per_system(table, systems):
+        if batch_size == 1:
+            return table.expand(len(systems), -1)
+        return table[systems]
+
     # Compute the grid index for each dimension for each atom
     # The source tiles include the unshifted atoms and therefore every target.
     # One reduction suffices; Python max(tensor, tensor) also synchronizes an
@@ -706,6 +726,8 @@ def _cell_candidates(
         if max_coordinate / grid_resolution > 200:
             grid_resolution = max_coordinate / 200
         origin = atom_pos.new_zeros((batch_size, 3))
+    elif batch_size == 1:
+        origin = atom_pos.amin(0, keepdim=True)
     else:
         origin = atom_pos.new_zeros((batch_size, 3))
         origin.scatter_reduce_(
@@ -715,16 +737,28 @@ def _cell_candidates(
             reduce="amin",
             include_self=False,
         )
+    shifted = source_atom_pos - per_system(origin, source_atom_image)
+    if not legacy_order:
         # The sparse integer hash must fit int64, including batch offsets.
-        max_extent = (source_atom_pos - origin[source_atom_image]).abs().amax(0)
+        max_extent = shifted.abs().amax(0)
         safe_axis = min(1000000, int((2**59 / max(1, batch_size)) ** (1 / 3)))
         # Widen only the overflowing axes so vacuum in x cannot crowd y/z bins.
         grid_resolution = (max_extent / safe_axis).clamp_min(grid_resolution)
-    source_atom_grid = torch.floor(
-        (source_atom_pos - origin[source_atom_image]) / grid_resolution
-    ).long()
-    target_grid_float = (target_atom_pos - origin[target_atom_image]) / grid_resolution
-    target_atom_grid = torch.floor(target_grid_float).long()
+    shared_grid = (
+        source_atom_pos is target_atom_pos and source_atom_image is target_atom_image
+    )
+    source_grid_float = shifted / grid_resolution
+    del shifted
+    source_atom_grid = torch.floor(source_grid_float).long()
+    if shared_grid:
+        target_grid_float = source_grid_float
+        target_atom_grid = source_atom_grid
+    else:
+        target_grid_float = (
+            target_atom_pos - per_system(origin, target_atom_image)
+        ) / grid_resolution
+        target_atom_grid = torch.floor(target_grid_float).long()
+    del source_grid_float
 
     # Reduce directly into one row per system. Padding all systems to the
     # largest tiled system wastes memory and includes spurious zero grid
@@ -747,33 +781,33 @@ def _cell_candidates(
     grid_size = grid_max - grid_min + 1
     grid_length = grid_size[:, 0] * grid_size[:, 1] * grid_size[:, 2]
     # Offset between grids for each image
-    grid_offset = torch.cat((grid_length.new_zeros(1), grid_length.cumsum(0)))
-    num_grid_cells = grid_offset[-1]
-
-    # Subtract the minimum grid index so they are zero indexed
-    source_atom_grid = source_atom_grid - grid_min[source_atom_image]
-    target_atom_grid = target_atom_grid - grid_min[target_atom_image]
+    if batch_size == 1:
+        num_grid_cells = grid_length[0]
+    else:
+        grid_offset = torch.cat((grid_length.new_zeros(1), grid_length.cumsum(0)))
+        num_grid_cells = grid_offset[-1]
 
     def grid_ids(grid, size, systems):
         x, y, z = grid.unbind(-1)
-        return x + size[:, 0] * (y + size[:, 1] * z) + grid_offset[systems]
+        ids = x + size[:, 0] * (y + size[:, 1] * z)
+        return ids if batch_size == 1 else ids + grid_offset[systems]
 
-    source_atom_grid_id = grid_ids(
-        source_atom_grid, grid_size[source_atom_image], source_atom_image
-    )
-    target_atom_grid_size = grid_size[target_atom_image]
+    target_atom_grid_size = per_system(grid_size, target_atom_image)
+    target_atom_grid = target_atom_grid - per_system(grid_min, target_atom_image)
     target_atom_grid_id = grid_ids(
         target_atom_grid, target_atom_grid_size, target_atom_image
     )
+    if shared_grid:
+        source_atom_grid_id = target_atom_grid_id
+    else:
+        source_atom_grid_id = grid_ids(
+            source_atom_grid - per_system(grid_min, source_atom_image),
+            per_system(grid_size, source_atom_image),
+            source_atom_image,
+        )
 
-    # Keep only occupied cells. A dense [all cells, maximum occupancy]
-    # table scales with vacuum volume and the densest cell in any system.
     # Sorting is unchanged so ties retain the previous source traversal order.
     sort_grid_id, sort_indices = torch.sort(source_atom_grid_id)
-    occupied_grid_ids, grid_cell_atom_count = torch.unique_consecutive(
-        sort_grid_id, return_counts=True
-    )
-    grid_cell_start = torch.cumsum(grid_cell_atom_count, 0) - grid_cell_atom_count
 
     # How many grid cells do we need to include in each direction given the search radius?
     padding_size = math.floor(radius / grid_resolution) + 1 if legacy_order else 2
@@ -791,22 +825,19 @@ def _cell_candidates(
         dim=-1,
     )
     padding_ids = (padding_offsets * strides[:, None]).sum(dim=2)
-    cell_to_occupied = None
-    if num_grid_cells <= 4 * len(source_atom_grid_id):
-        cell_to_occupied = torch.full(
-            (num_grid_cells + 1,),
-            len(occupied_grid_ids),
-            device=device,
-            dtype=torch.long,
+    # Materialize the size once, only when the host must choose a layout.
+    # A bounded dense histogram needs no data-dependent unique output or
+    # cell-to-row table. Keep the existing sort for the order within ties.
+    num_grid_cells = int(num_grid_cells)
+    dense = num_grid_cells <= _DENSE_GRID_RATIO * len(source_atom_grid_id)
+    if dense:
+        # One extra slot is the zero-count sentinel for out-of-bounds cells.
+        grid_cell_atom_count = get_counts(source_atom_grid_id, num_grid_cells + 1)
+    else:
+        occupied_grid_ids, grid_cell_atom_count = torch.unique_consecutive(
+            sort_grid_id, return_counts=True
         )
-        cell_to_occupied[occupied_grid_ids] = torch.arange(
-            len(occupied_grid_ids), device=device
-        )
-        # Missing and out-of-bounds stencil cells map to a zero count.
-        # Positive-count groups still reference the original occupied rows.
-        grid_cell_atom_count = torch.cat(
-            (grid_cell_atom_count, grid_cell_atom_count.new_zeros(1))
-        )
+    grid_cell_start = grid_cell_atom_count.cumsum(0) - grid_cell_atom_count
     tile = max(1, _STENCIL_TILE // num_padding_grid_cells)
     source_parts, target_parts, squared_parts = [], [], []
     for start in range(0, len(target_atom_pos), tile):
@@ -817,7 +848,7 @@ def _cell_candidates(
             (grid_index >= 0) & (grid_index < target_atom_grid_size[rows, None])
         ).all(-1)
         if not legacy_order:
-            relative = target_grid_float[rows] - grid_min[systems]
+            relative = target_grid_float[rows] - per_system(grid_min, systems)
             # Reuse the tile's distance buffer through the cutoff comparison.
             delta = (grid_index - relative[:, None]).clamp_min_(0)
             delta.add_((relative[:, None] - grid_index).sub_(1).clamp_min_(0))
@@ -826,19 +857,19 @@ def _cell_candidates(
             in_bounds &= delta.square_().sum(-1) <= radius * radius
             del delta
         del grid_index
-        keys = target_atom_grid_id[rows, None] + padding_ids[systems]
+        keys = target_atom_grid_id[rows, None] + per_system(padding_ids, systems)
         keys.masked_fill_(~in_bounds, num_grid_cells)
         keys = keys.flatten()
-        if cell_to_occupied is None:
+        if dense:
+            occupied = keys
+            counts = grid_cell_atom_count[occupied]
+        else:
             occupied = torch.searchsorted(occupied_grid_ids, keys).clamp_max(
                 len(occupied_grid_ids) - 1
             )
             counts = torch.where(
                 occupied_grid_ids[occupied] == keys, grid_cell_atom_count[occupied], 0
             )
-        else:
-            occupied = cell_to_occupied[keys]
-            counts = grid_cell_atom_count[occupied]
         ends = counts.cumsum(0)
         total = int(ends[-1])
         # Bound atom pairs even when one occupied bin contains a dense cluster.
@@ -955,11 +986,12 @@ def radius_graph_pbc_v2(
             _borrow_integer_cartesian_table(*map(int, row), device).to(cell.dtype)
             for row in reps
         ]
-        cells_per_image = torch.tensor(counts, device=device, dtype=torch.long)
         if batch_size == 1:
+            cells_per_image = None  # The cloud size follows from the tensor shapes.
             unit_cell = unit_cells[0]
             pbc_cell_offsets = unit_cell @ cell[0]
         else:
+            cells_per_image = torch.tensor(counts, device=device, dtype=torch.long)
             unit_cell = torch.cat(unit_cells)
             pbc_cell_offsets = torch.cat(
                 [
@@ -1071,7 +1103,8 @@ def radius_graph_pbc_v2(
             keep = d2 <= radius * radius
             if not include_zero_distance:
                 keep &= d2 != 0
-            si, ti, d2 = si[keep], ti[keep], d2[keep]
+            kept = keep.nonzero().flatten()
+            si, ti, d2 = (t.index_select(0, kept) for t in (si, ti, d2))
         parts.append((si, ti if selected is None else selected[ti], d2))
     if len(parts) == 1:
         source_atom_edge_index, target_atom_edge_index, atom_distance_sqr = parts[0]
@@ -1083,6 +1116,7 @@ def radius_graph_pbc_v2(
             ti[order],
             d2[order],
         )
+    source_count = len(source_atom_pos)
     del source_atom_pos, target_atom_pos
     # Map targets once, before capping, so global per-atom degrees also
     # remain correct for an unsorted caller partition.
@@ -1098,12 +1132,14 @@ def radius_graph_pbc_v2(
         max_num_neighbors_threshold=max_num_neighbors_threshold,
         enforce_max_strictly=enforce_max_neighbors_strictly,
         _atom_count=len(data.pos),
+        _source_count=source_count,
     )
     # The cap helper returns a broadcast scalar for under-cap graphs. Its
     # stride is host metadata, so this fast path requires no device readback.
     if max_num_neighbors_threshold > 0 and mask.stride(0) != 0:
-        target_idx = target_idx[mask]
-        source_atom_edge_index = source_atom_edge_index[mask]
+        kept = mask.nonzero().flatten()
+        target_idx = target_idx.index_select(0, kept)
+        source_atom_edge_index = source_atom_edge_index.index_select(0, kept)
     if periodic:
         source_idx = source_atom_index[source_atom_edge_index]
         source_cell = unit_cell[pbc_cell_index[source_atom_edge_index]].long() + (

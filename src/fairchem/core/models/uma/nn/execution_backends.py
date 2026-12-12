@@ -508,6 +508,7 @@ class UMASFastPortableBackend(UMASFastPytorchBackend):
             num_nodes,
             sphere_channels,
             residual,
+            _from_edges=scatter_target.ndim == 2,
         )
 
     @staticmethod

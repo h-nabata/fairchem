@@ -204,7 +204,8 @@ class Edgewise(torch.nn.Module):
                 residual=residual,
             )
         edge_index_partitions = edge_index_local.split(tile, dim=1)
-        scatter_target_partitions = scatter_target.split(tile)
+        # The portable compiled path can carry the full [2, E] topology.
+        scatter_target_partitions = scatter_target.split(tile, dim=-1)
         wigner_partitions = wigner.split(tile, dim=0)
         wigner_inv_partitions = wigner_inv_envelope.split(tile, dim=0)
         x_edge_partitions = x_edge.split(tile, dim=0)

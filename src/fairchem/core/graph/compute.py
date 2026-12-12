@@ -540,7 +540,15 @@ def get_pbc_distances(
     _owned_topology: bool = False,
     _frame=None,
 ):
-    if _frame is None:
+    if _frame is not None and _frame[1] is None and pos.dtype == cell.dtype:
+        # Validated nonperiodic v2 search emits only zero image shifts. No
+        # precision readback or cancellation correction is needed. Retain the
+        # zero cell Jacobian for stress and higher derivatives when requested.
+        distance_vectors = pos[edge_index[0]] - pos[edge_index[1]]
+        if return_offsets or (torch.is_grad_enabled() and cell.requires_grad):
+            offsets = edge_cell_offsets(cell, cell_offsets, neighbors)
+            distance_vectors = distance_vectors + offsets
+    elif _frame is None or _frame[1] is None:
         distance_vectors, offsets = external_edge_geometry(
             pos, edge_index, cell, cell_offsets, neighbors
         )
@@ -687,6 +695,8 @@ def generate_graph(
         if validate_graph_geometry(data, _pbc_flags=pbc):
             # Keep the differentiable frame outside the no_grad search.
             frame = periodic_search_frame(data, pbc)
+        else:
+            frame = (data.pos, None, None)
     elif radius_pbc_version in (1, 2):
         flags = system_pbc_flags(data, pbc)
         if bool(flags.any()):
@@ -714,7 +724,7 @@ def generate_graph(
             pbc=pbc,
             method=graph_search_method,
             # Reuse validation even when no periodic frame was needed.
-            _frame=frame if frame is not None else (data.pos, None, None),
+            _frame=frame,
             _preserve_cell_order=preserve_cell_order,
         )
     else:

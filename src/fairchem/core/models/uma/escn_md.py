@@ -1099,7 +1099,15 @@ class eSCNMDBackbone(nn.Module, MOLEInterface):
 
                 if _compiled_wigner_enabled(self.sphere_channels, x_message, wigner):
                     message_edges = prepare_topology(message_edges, x_message.shape[0])
-                    message_target = message_edges[1]
+                    # Inductor can recreate the row view with a different
+                    # version counter even when it shares the same storage.
+                    # Carry the same [2, E] tensor into both opaque operators
+                    # and select row 1 inside scatter, including its adjoint.
+                    message_target = (
+                        message_edges
+                        if torch.compiler.is_compiling()
+                        else message_edges[1]
+                    )
 
         # Get edge embeddings for each layer
         # General backend: raw x_edge (rad_func computed inside SO2_Convolution)
