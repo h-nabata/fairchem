@@ -1077,6 +1077,30 @@ class eSCNMDBackbone(nn.Module, MOLEInterface):
         # Update spherical node embeddings
         ###############################################################
 
+        message_edges = graph_dict["edge_index"]
+        message_target = data_dict["scatter_target"]
+        if (
+            message_edges.device.type == "xpu"
+            and self.otf_graph
+            and not self.training
+            and not gp_utils.initialized()
+            and getattr(self.backend, "supports_residual_scatter", False)
+        ):
+            from fairchem.core.models.uma.nn.wigner_topology import (
+                _POLICY,
+                prepare_topology,
+            )
+
+            policy = _POLICY.get()
+            if policy is not None and policy[0] == "shared":
+                from fairchem.core.models.uma.nn.portable_wigner import (
+                    _compiled_wigner_enabled,
+                )
+
+                if _compiled_wigner_enabled(self.sphere_channels, x_message, wigner):
+                    message_edges = prepare_topology(message_edges, x_message.shape[0])
+                    message_target = message_edges[1]
+
         # Get edge embeddings for each layer
         # General backend: raw x_edge (rad_func computed inside SO2_Convolution)
         # Fast backends: precomputed radials
@@ -1105,14 +1129,14 @@ class eSCNMDBackbone(nn.Module, MOLEInterface):
                 x_message = self.blocks[i](
                     x_message,
                     layer_radial,
-                    graph_dict["edge_index"],
+                    message_edges,
                     wigner,
                     wigner_inv_envelope,
                     total_atoms_across_gp_ranks=data_dict["atomic_numbers_full"].shape[
                         0
                     ],
                     sys_node_embedding=sys_node_embedding,
-                    scatter_target=data_dict["scatter_target"],
+                    scatter_target=message_target,
                     gp_ctx=gp_ctx,
                 )
                 # balance any channels requested

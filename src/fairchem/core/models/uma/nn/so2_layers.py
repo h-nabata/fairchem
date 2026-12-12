@@ -142,12 +142,16 @@ class SO2_m_Conv_Block(torch.nn.Module):
         self._w_block_key = None
         self._w_block_owner = ()
         self._w_block_event = None
+        self.register_buffer("_w_sum", None, persistent=False)
+        self._w_sum_meta = None
 
     def _apply(self, fn, recurse=True):
         self._w_block = None
         self._w_block_key = None
         self._w_block_owner = ()
         self._w_block_event = None
+        self._w_sum = None
+        self._w_sum_meta = None
         return super()._apply(fn, recurse=recurse)
 
     def __getstate__(self):
@@ -157,7 +161,16 @@ class SO2_m_Conv_Block(torch.nn.Module):
         state["_w_block_key"] = None
         state["_w_block_owner"] = ()
         state["_w_block_event"] = None
+        state["_buffers"]["_w_sum"] = None
+        state["_w_sum_meta"] = None
         return state
+
+    def __setstate__(self, state):
+        super().__setstate__(state)
+        # Whole-module checkpoints can predate this derived buffer.
+        if "_w_sum" not in self._buffers:
+            self.register_buffer("_w_sum", None, persistent=False)
+        self._w_sum_meta = None
 
     def _make_w_block(self) -> torch.Tensor:
         W1, W2 = self.fc.weight.split(self.out_channels_half, dim=0)
@@ -165,7 +178,7 @@ class SO2_m_Conv_Block(torch.nn.Module):
             (torch.cat((W1, -W2), dim=1), torch.cat((W2, W1), dim=1)), dim=0
         ).contiguous()
 
-    _derived_inference_buffers = frozenset({"_w_block"})
+    _derived_inference_buffers = frozenset({"_w_block", "_w_sum"})
 
     @torch.inference_mode(False)
     @torch.no_grad()
@@ -206,8 +219,56 @@ class SO2_m_Conv_Block(torch.nn.Module):
         _wait_cache_event(self._w_block_event, self._w_block)
         return self._w_block
 
+    def _weight_sum(self, a, b):
+        # Let the compiler fold the sum. Reading a version counter or
+        # changing Python cache state inside a captured graph is unsafe.
+        if torch.compiler.is_compiling():
+            return a + b
+        if (
+            torch._C._are_functorch_transforms_active()
+            or torch.autograd.forward_ad._current_level >= 0
+        ):
+            # A transform-local tensor cannot be reused after its scope.
+            return a + b
+        key = _tensor_cache_key(self.fc.weight)
+        if key is None:
+            # Inference tensors cannot be saved as operands for force VJPs.
+            return None
+        meta = self._w_sum_meta
+        if self._w_sum is None or meta is None or meta[0] != key:
+            # Energy-only inference can warm this cache before a force/HVP
+            # call. Its tensors must be usable by autograd on that call.
+            with torch.inference_mode(False):
+                self._w_sum = a + b
+            # Retain the source parameter so a recycled id cannot match.
+            self._w_sum_meta = (key, self.fc.weight, _record_cache_event(self._w_sum))
+        else:
+            _wait_cache_event(meta[2], self._w_sum)
+        return self._w_sum
+
     def packed_linear(self, x):
         if not getattr(self, "compact_weights", False):
+            if (
+                getattr(self, "three_m", False)
+                and not self.training
+                and type(self.fc) is Linear
+                and self.fc.bias is None
+                and not self.fc.weight.requires_grad
+                and x.dtype == self.fc.weight.dtype == torch.float32
+                and x.device.type in {"cpu", "xpu"}
+                and not torch.is_autocast_enabled(x.device.type)
+            ):
+                a, b = self.fc.weight.chunk(2, dim=0)
+                ab = self._weight_sum(a, b)
+                if ab is None:
+                    return x @ self.block_weight().T
+                real, imag = x.chunk(2, dim=-1)
+                p = real @ a.T
+                q = imag @ b.T
+                r = (real + imag) @ ab.T
+                # Only the fresh GEMM result is overwritten. The three
+                # products remain ordinary differentiable torch operations.
+                return torch.cat((p - q, r.sub_(p).sub_(q)), dim=-1)
             return x @ self.block_weight().T
         # Apply the original real and imaginary weights to both halves,
         # without expanding [W1, -W2; W2, W1] in device memory.
@@ -230,6 +291,30 @@ class SO2_m_Conv_Block(torch.nn.Module):
         out_cat = self.packed_linear(x_cat)
 
         return out_cat.view(-1, 2, self.num_l, self.m_output_channels).unbind(1)
+
+
+def set_so2_three_m(model: nn.Module, *, enabled: bool = True) -> int:
+    """Opt into experimental three-product FP32 GEMMs on packed UMA orders.
+
+    Call on the predictor model before the first prediction. The flag survives
+    MoLE merging and conversion to the fast PyTorch and portable backends.
+    The unconverted and compact paths keep their original arithmetic. Returns
+    the number of orders marked, including those awaiting conversion.
+
+    The imaginary part can lose precision by cancellation. Validate forces for
+    the intended structure and device before choosing this over block GEMM.
+    """
+    if not isinstance(enabled, bool):
+        raise TypeError("enabled must be a boolean")
+    count = 0
+    for order in model.modules():
+        if isinstance(order, (SO2_m_Conv, SO2_m_Conv_Block)):
+            order.three_m = enabled
+            if isinstance(order, SO2_m_Conv_Block):
+                order._w_sum = None
+                order._w_sum_meta = None
+            count += 1
+    return count
 
 
 class SO2_Conv1_WithRadialBlock(torch.nn.Module):
@@ -588,6 +673,7 @@ def convert_so2_conv1(
     new.fc_m0 = old.fc_m0 if for_inference else copy.deepcopy(old.fc_m0)
     for target, source in zip(new.so2_m_conv, old.so2_m_conv, strict=True):
         target.fc = source.fc if for_inference else copy.deepcopy(source.fc)
+        target.three_m = getattr(source, "three_m", False)
         if not for_inference:
             target._build_w_block()
     new.rad_func = old.rad_func if for_inference else copy.deepcopy(old.rad_func)
@@ -629,6 +715,7 @@ def convert_so2_conv2(
     new.fc_m0 = old.fc_m0 if for_inference else copy.deepcopy(old.fc_m0)
     for target, source in zip(new.so2_m_conv, old.so2_m_conv, strict=True):
         target.fc = source.fc if for_inference else copy.deepcopy(source.fc)
+        target.three_m = getattr(source, "three_m", False)
         if not for_inference:
             target._build_w_block()
     new.train(old.training)

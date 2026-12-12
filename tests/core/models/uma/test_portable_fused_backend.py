@@ -271,7 +271,8 @@ def test_raw_kernel_index_validation_invalidates_changed_topology():
 
 @pytest.mark.parametrize("periodic", [False, True])
 @pytest.mark.parametrize("edge_chunk_size", [1, 32])
-def test_portable_backend_full_uma_energy_force_stress(periodic, edge_chunk_size):
+@pytest.mark.parametrize("tile", ["untiled", "save", "recompute"])
+def test_portable_backend_full_uma_energy_force_stress(periodic, edge_chunk_size, tile):
     torch.manual_seed(27)
     atoms = bulk("Cu", "fcc", a=3.7, cubic=True) if periodic else molecule("H2O")
     atoms.center(vacuum=4)
@@ -316,6 +317,11 @@ def test_portable_backend_full_uma_energy_force_stress(periodic, edge_chunk_size
     candidate = model.prepare_for_inference(
         AtomicData.from_ase(atoms, task_name="omat"), settings
     )
+    for block in candidate.blocks:
+        if tile == "save":
+            block.edge_wise.edge_tile = 3
+        elif tile == "recompute":
+            block.edge_wise.activation_checkpoint_chunk_size = 3
     assert candidate.edge_chunk_size == edge_chunk_size
     assert isinstance(candidate.backend, UMASFastPortableBackend)
     assert all(

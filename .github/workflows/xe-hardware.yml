@@ -3,10 +3,19 @@ name: Xe hardware validation
 on:
   workflow_dispatch:
   pull_request:
-    branches: [intel-xpu-fp32]
+    branches: [intel-xpu-fp32, main]
     paths:
       - "main.py"
       - "src/fairchem/**"
+      - "src/xeuma/**"
+      - "benchmarks/xeuma/**"
+      - "tests/core/**/test_xeuma*.py"
+      - "tests/core/models/uma/test_cpu_fp32_wigner.py"
+      - "tests/core/models/uma/test_xpu_wigner_fma.py"
+      - "tests/core/calculate/test_requested_properties.py"
+      - "tests/core/components/test_batch_server_interop.py"
+      - "tests/core/datasets/test_atomic_data_interop.py"
+      - "tests/core/scripts/test_benchmark_xpu_batch.py"
       - "tests/core/common/test_distributed_subgroup_audit.py"
       - "tests/core/components/test_batch_server_live_cpu.py"
       - ".github/workflows/xe-hardware.yml"
@@ -46,6 +55,17 @@ jobs:
           print(*project["optional-dependencies"]["ray"], "pytest", "syrupy", "pymatgen", "pyarrow", "scikit-learn", sep="\n")
           PYDEPS
           uv pip install --system -r "$RUNNER_TEMP/fairchem-cpu-deps.txt"
+      - name: Run portable regression tests
+        run: |
+          python -m pytest -q tests/core/calculate/test_requested_properties.py \
+            tests/core/components/test_batch_server_interop.py \
+            tests/core/datasets/test_atomic_data_interop.py \
+            tests/core/scripts/test_benchmark_xpu_batch.py \
+            tests/core/calculate/test_xeuma*.py \
+            tests/core/models/uma/test_xeuma*.py \
+            tests/core/scripts/test_xeuma*.py \
+            tests/core/models/uma/test_cpu_fp32_wigner.py \
+            tests/core/graph/test_xeuma_graph_sync.py
       - name: Exercise real Gloo process groups and a local Ray Serve deployment
         run: |
           python -m pytest -q tests/core/common/test_distributed_subgroup_audit.py \
@@ -64,7 +84,6 @@ jobs:
             tests/core/calculate/test_ase_interop_jobs.py::test_validation_owns_nested_info_on_ase_subclasses \
             tests/core/calculate/test_nitro_wrappers_interop.py::test_atomic_data_accepts_owned_cpu_tensor_metadata \
             tests/core/calculate/test_nitro_wrappers_interop.py::test_nonperiodic_external_graph_completes_only_owned_cell \
-            tests/core/components/test_batch_server_interop.py::test_checkpoint_update_preserves_cached_client_interface \
             tests/core/units/mlip_unit/test_predict_interoperability.py::test_remote_validation_rechecks_mutations_and_owns_returned_metadata \
             tests/core/units/mlip_unit/test_predict_interoperability.py::test_remote_ase_defaults_are_reused_for_changed_geometry \
             tests/core/components/test_md_runner.py \
@@ -93,7 +112,7 @@ jobs:
             tests/core/units/mlip_unit/test_quintic_radial_settings.py \
             tests/core/units/mlip_unit/test_quintic_radial_predict.py \
             tests/core/scripts/test_benchmark_quintic_radial.py
-      - name: Exercise the Intel Triton polynomial and adjoint in the CPU interpreter
+      - name: Exercise Intel Triton radial and Wigner kernels in the CPU interpreter
         env:
           TRITON_INTERPRET: "1"
         run: |
@@ -103,7 +122,8 @@ jobs:
           export PYTHONPATH="$RUNNER_TEMP/quintic-triton:$PYTHONPATH"
           python -c 'import triton.language.extra.intel.libdevice'
           python -m pytest -c packages/fairchem-core/pyproject.toml \
-            tests/core/models/uma/nn/test_xpu_quintic_radial.py::test_raw_triton_interpreter
+            tests/core/models/uma/nn/test_xpu_quintic_radial.py::test_raw_triton_interpreter \
+            tests/core/models/uma/test_xpu_wigner_fma.py::test_raw_wigner_interpreter
 
   two-b70:
     if: github.repository == 'h-nabata/fairchem' && github.ref == 'refs/heads/intel-xpu-fp32' && vars.XE_B70_CI == 'true'

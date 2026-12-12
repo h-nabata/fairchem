@@ -20,6 +20,10 @@ class SeriesBSettings:
     Workflow approximations (distillation, RESPA, relaxation and curvature
     estimation) have separate entry points; selecting these settings never
     changes a model architecture or starts an optimization or simulation.
+
+    ``bf16_3prod`` uses the high-high product and two cross terms from two
+    BF16 components per operand. ``bf16_split2`` includes the residual-residual
+    product as well. Both use FP32 outputs and surrogate input derivatives.
     """
 
     gemm_precision: str = "fp32"
@@ -46,6 +50,7 @@ class SeriesBSettings:
             "fp32",
             "bf16",
             "fp16",
+            "bf16_3prod",
             "bf16_split2",
             "bf16_split3",
         }:

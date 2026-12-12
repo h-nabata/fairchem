@@ -13,8 +13,17 @@ import torch
 import triton
 import triton.language as tl
 
-from .portable_wigner import _check_kernel_indices, consumer_adjoint
+from .portable_wigner import consumer_adjoint
+from .wigner_topology import kernel_indices
 from .xpu_wigner_kernels import _require_strict_math
+
+
+def _fma_options(mode: str):
+    """Specialize each launch without changing the process-wide fast math knob."""
+    if mode not in ("off", "on", "explicit"):
+        raise ValueError("FAIRCHEM_XPU_WIGNER_FMA must be off, on or explicit")
+    # For explicit FMA contract only the expressions marked with tl.fma.
+    return {"enable_fp_fusion": mode == "on", "EXPLICIT_FMA": mode == "explicit"}
 
 
 @triton.jit
@@ -68,7 +77,17 @@ def _row_block(row):
 
 
 @triton.jit
-def _edge_slabs(G0, G1, G2, W, INDEX, NODE, C: tl.constexpr, BLOCK: tl.constexpr):
+def _edge_slabs(
+    G0,
+    G1,
+    G2,
+    W,
+    INDEX,
+    NODE,
+    C: tl.constexpr,
+    BLOCK: tl.constexpr,
+    EXPLICIT_FMA: tl.constexpr,
+):
     edge = tl.program_id(0).to(tl.int64)
     row = tl.program_id(1)
     lane = tl.arange(0, BLOCK)
@@ -78,9 +97,13 @@ def _edge_slabs(G0, G1, G2, W, INDEX, NODE, C: tl.constexpr, BLOCK: tl.constexpr
     output = tl.full((BLOCK,), 0, tl.float32)
     for j in tl.static_range(5):
         source = _slab_row(G0, G1, G2, edge, first + j, C)
-        feature = tl.load(source + lane, (lane < C) & (width > j), 0)
+        # Normalize mixed scalar and vector masks to boolean lanes also in the Triton interpreter.
+        feature = tl.load(source + lane, ((lane < C) & (width > j)) != 0, 0)
         weight = tl.load(block + (row - first) * width + j, width > j, 0)
-        output += weight * feature
+        if EXPLICIT_FMA:
+            output = tl.fma(weight, feature, output)
+        else:
+            output += weight * feature
     tl.atomic_add(NODE + (atom * 9 + row) * C + lane, output, lane < C, sem="relaxed")
 
 
@@ -100,6 +123,7 @@ def _edge_slabs_adjoint(
     C: tl.constexpr,
     BLOCK: tl.constexpr,
     EDGE_TILE: tl.constexpr,
+    EXPLICIT_FMA: tl.constexpr,
 ):
     # The adjoint writes disjoint edge gradients. Group edges within a workgroup
     # and reduce each Wigner coefficient across channels independently.
@@ -118,17 +142,22 @@ def _edge_slabs_adjoint(
     )
     out = tl.full((EDGE_TILE, BLOCK), 0, tl.float32)
     for j in tl.static_range(5):
-        valid = mask & (width > j)
+        valid = (mask & (width > j)) != 0
         source = _slab_row(G0, G1, G2, edge, first + j, C)
         feature = tl.load(source[:, None] + lane[None, :], valid, 0)
         tl.store(
             DW + weight_base + local_row * width + j,
             tl.sum(incoming * feature, 1),
-            live & (width > j),
+            (live & (width > j)) != 0,
         )
-        weight = tl.load(W + weight_base + j * width + local_row, live & (width > j), 0)
+        weight = tl.load(
+            W + weight_base + j * width + local_row, (live & (width > j)) != 0, 0
+        )
         value = tl.load(GRAD + (node_base + j * C)[:, None] + lane[None, :], valid, 0)
-        out += weight[:, None] * value
+        if EXPLICIT_FMA:
+            out = tl.fma(weight[:, None], value, out)
+        else:
+            out += weight[:, None] * value
     dest = _slab_row(D0, D1, D2, edge, row, C)
     tl.store(dest[:, None] + lane[None, :], out, mask)
 
@@ -149,7 +178,7 @@ def _validate(g0, g1, g2, w, target, nodes, channels):
         )
     ):
         raise ValueError("invalid l=2 Wigner or packed M-major features")
-    _check_kernel_indices(target, nodes)
+    return kernel_indices(target, nodes)
 
 
 @torch.library.custom_op(
@@ -163,9 +192,11 @@ def scatter(
     target: torch.Tensor,
     nodes: int,
     channels: int,
+    fma: str = "off",
 ) -> torch.Tensor:
     _require_strict_math()
-    _validate(g0, g1, g2, w, target, nodes, channels)
+    options = _fma_options(fma)
+    target = _validate(g0, g1, g2, w, target, nodes, channels)
     edges = target.numel()
     result = g0.new_zeros((nodes, 9, channels))
     if edges:
@@ -177,13 +208,13 @@ def scatter(
                 channels,
                 triton.next_power_of_2(channels),
                 num_warps=4,
-                enable_fp_fusion=False,
+                **options,
             )
     return result
 
 
 @scatter.register_fake
-def _fake_scatter(g0, g1, g2, w, target, nodes, channels):
+def _fake_scatter(g0, g1, g2, w, target, nodes, channels, fma="off"):
     return g0.new_empty((nodes, 9, channels))
 
 
@@ -198,8 +229,10 @@ def _adjoint(
     w: torch.Tensor,
     target: torch.Tensor,
     channels: int,
+    fma: str = "off",
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     _require_strict_math()
+    options = _fma_options(fma)
     if (
         grad.ndim != 3
         or grad.shape[1:] != (9, channels)
@@ -207,7 +240,7 @@ def _adjoint(
         or grad.dtype != g0.dtype
     ):
         raise ValueError("invalid node gradient")
-    _validate(g0, g1, g2, w, target, grad.shape[0], channels)
+    target = _validate(g0, g1, g2, w, target, grad.shape[0], channels)
     outputs = tuple(
         torch.empty_like(a, memory_format=torch.contiguous_format)
         for a in (g0, g1, g2, w)
@@ -224,13 +257,13 @@ def _adjoint(
                 triton.next_power_of_2(channels),
                 edge_tile,
                 num_warps=4,
-                enable_fp_fusion=False,
+                **options,
             )
     return outputs
 
 
 @_adjoint.register_fake
-def _fake_adjoint(grad, g0, g1, g2, w, target, channels):
+def _fake_adjoint(grad, g0, g1, g2, w, target, channels, fma="off"):
     return tuple(
         torch.empty_like(a, memory_format=torch.contiguous_format)
         for a in (g0, g1, g2, w)
@@ -240,12 +273,16 @@ def _fake_adjoint(grad, g0, g1, g2, w, target, channels):
 def _setup(ctx, inputs, output):
     ctx.save_for_backward(*inputs[:5])
     ctx.channels = inputs[6]
+    ctx.fma = inputs[7]
 
 
 def _backward(ctx, grad):
     g0, g1, g2, w, target = ctx.saved_tensors
-    op = consumer_adjoint if torch.is_grad_enabled() else _adjoint
-    return (*op(grad, g0, g1, g2, w, target, ctx.channels), None, None, None)
+    if torch.is_grad_enabled():
+        grads = consumer_adjoint(grad, g0, g1, g2, w, target, ctx.channels)
+    else:
+        grads = _adjoint(grad, g0, g1, g2, w, target, ctx.channels, ctx.fma)
+    return (*grads, None, None, None, None)
 
 
 scatter.register_autograd(_backward, setup_context=_setup)

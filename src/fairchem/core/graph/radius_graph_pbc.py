@@ -91,6 +91,8 @@ def get_max_neighbors_mask(
     max_num_neighbors_threshold,
     degeneracy_tolerance: float = 0.01,
     enforce_max_strictly: bool = False,
+    *,
+    _atom_count: int | None = None,
 ):
     """
     Strict selection retains up to k nearest neighbors. The historical
@@ -110,7 +112,9 @@ def get_max_neighbors_mask(
     """
 
     device = natoms.device
-    num_atoms = natoms.sum()
+    # v2 has validated the total against the position shape. Reading the
+    # reduction back for an allocation would serialize the device queue.
+    num_atoms = natoms.sum() if _atom_count is None else _atom_count
 
     # Get number of neighbors
     num_neighbors = get_counts(index, num_atoms)
@@ -488,7 +492,7 @@ def radius_graph_pbc(
     return edge_index, unit_cell, num_neighbors_image
 
 
-def validate_graph_geometry(data):
+def validate_graph_geometry(data, *, _pbc_flags=None):
     """
     Reject invalid coordinates before they can silently disappear from a graph.
     """
@@ -541,11 +545,17 @@ def validate_graph_geometry(data):
                     "Graph batch must group atoms contiguously according to natoms",
                 )
             )
-    for passed, (_, message) in zip(
-        torch.stack([flag for flag, _ in checks]).tolist(), checks, strict=True
-    ):
+    # One host read serves both the validation errors and the v2 search
+    # decision. The full per-system flags still govern every physical image.
+    flags = [flag for flag, _ in checks]
+    if _pbc_flags is not None:
+        flags.append(_pbc_flags.any())
+    results = torch.stack(flags).tolist()
+    periodic = results.pop() if _pbc_flags is not None else None
+    for passed, (_, message) in zip(results, checks, strict=True):
         if not passed:
             raise ValueError(message)
+    return periodic
 
 
 def system_pbc_flags(data, pbc=None):
@@ -893,11 +903,14 @@ def radius_graph_pbc_v2(
     # explicit override (including always_use_pbc) must also control image
     # repetitions, not only the global warning/check flags.
     sys_pbc = system_pbc_flags(data, pbc)
-    pbc = sys_pbc.any(dim=0).tolist()
-
     device = data.pos.device
-    if _frame is None:
-        validate_graph_geometry(data)
+    # The internal frame carries the already checked periodicity decision.
+    # Its image tensor is absent only for a validated nonperiodic system.
+    periodic = (
+        validate_graph_geometry(data, _pbc_flags=sys_pbc)
+        if _frame is None
+        else _frame[1] is not None
+    )
     batch_size = len(data.natoms)
     node_partition = None
     if hasattr(data, "node_partition"):
@@ -928,7 +941,7 @@ def radius_graph_pbc_v2(
 
     atom_pos = data.pos
     image_numbers = None
-    if any(pbc):
+    if periodic:
         cell = data.cell
         atom_pos, image_numbers, reciprocal = (
             periodic_search_frame(data, sys_pbc) if _frame is None else _frame
@@ -970,10 +983,10 @@ def radius_graph_pbc_v2(
     if _preserve_cell_order and method == "cell":
         # The historical traversal sorts an unpruned atom/image cloud. Only
         # opt into that scratch when it fits within one existing pair tile.
-        images = max(counts) if any(pbc) else 1
+        images = max(counts) if periodic else 1
         legacy_order |= len(atom_pos) * images <= _CELL_PAIR_TILE
 
-    if any(pbc):
+    if periodic:
         source_atom_index, pbc_cell_index, source_atom_pos = source_cloud(
             atom_pos,
             target_atom_pos if method in ("all_pairs", "bvh") else atom_pos,
@@ -1084,13 +1097,14 @@ def radius_graph_pbc_v2(
         atom_distance=atom_distance_sqr,
         max_num_neighbors_threshold=max_num_neighbors_threshold,
         enforce_max_strictly=enforce_max_neighbors_strictly,
+        _atom_count=len(data.pos),
     )
     # The cap helper returns a broadcast scalar for under-cap graphs. Its
     # stride is host metadata, so this fast path requires no device readback.
     if max_num_neighbors_threshold > 0 and mask.stride(0) != 0:
         target_idx = target_idx[mask]
         source_atom_edge_index = source_atom_edge_index[mask]
-    if any(pbc):
+    if periodic:
         source_idx = source_atom_index[source_atom_edge_index]
         source_cell = unit_cell[pbc_cell_index[source_atom_edge_index]].long() + (
             image_numbers[target_idx] - image_numbers[source_idx]

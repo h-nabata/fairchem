@@ -9,12 +9,15 @@ Compact l=2 XPU gather, Wigner rotation, radial scaling and packed SO2 inputs.
 
 from __future__ import annotations
 
+import os
+
 import torch
 import triton
 import triton.language as tl
 
-from .portable_wigner import _check_kernel_indices, producer_adjoint
-from .xpu_compiled_consumer import _packed
+from .portable_wigner import producer_adjoint
+from .wigner_topology import kernel_indices
+from .xpu_compiled_consumer import _fma_options, _packed
 from .xpu_wigner_kernels import _require_strict_math
 
 
@@ -41,9 +44,11 @@ def _rotate_row(features, W, row, rows, WIDTH: tl.constexpr):
     return tl.sum(features * weights[:, None], 0)
 
 
-# E is only the stride between the two rows of the contiguous index tensor.
-# Its alignment varies as neighbors cross the cutoff during a trajectory.
-@triton.jit(do_not_specialize=["E"], do_not_specialize_on_alignment=["E"])
+# Edge tiles retain the row pitch of the original [2, E] list. Keep the
+# pitch dynamic as neighbors cross the cutoff during a trajectory.
+@triton.jit(
+    do_not_specialize=["INDEX_STRIDE"], do_not_specialize_on_alignment=["INDEX_STRIDE"]
+)
 def _producer_block(
     X,
     INDEX,
@@ -55,7 +60,7 @@ def _producer_block(
     DX,
     DW,
     DR,
-    E,
+    INDEX_STRIDE,
     DEGREE: tl.constexpr,
     START: tl.constexpr,
     WIDTH: tl.constexpr,
@@ -64,13 +69,16 @@ def _producer_block(
     C: tl.constexpr,
     BLOCK: tl.constexpr,
     BACKWARD: tl.constexpr,
+    EXPLICIT_FMA: tl.constexpr,
 ):
     edge = tl.program_id(0).to(tl.int64)
     rows = tl.arange(0, ROWS)
     lane = tl.arange(0, BLOCK)
     valid = lane < 2 * C
     valid_rows = (rows[:, None] < WIDTH) & valid[None, :]
-    atom = tl.load(INDEX + (lane // C).to(tl.int64) * E + edge, valid, 0).to(tl.int64)
+    atom = tl.load(INDEX + (lane // C).to(tl.int64) * INDEX_STRIDE + edge, valid, 0).to(
+        tl.int64
+    )
     node_indices = atom * (9 * C) + START * C + lane % C
     xs = tl.load(X + rows[:, None] * C + node_indices[None, :], valid_rows, 0)
     w_block = W + edge * 35 + OFFSET
@@ -101,7 +109,12 @@ def _producer_block(
                     other = WIDTH - 1 - o
                     partner = _slab(G0, G1, G2, edge, other + START, 2 * C)
                     grad_other = tl.load(partner + lane, valid, 0)
-                    d_r += grad_other * _rotate_row(xs, w_block, other, rows, WIDTH)
+                    # Keep the reduction tree for rotations in every mode.
+                    paired = _rotate_row(xs, w_block, other, rows, WIDTH)
+                    if EXPLICIT_FMA:
+                        d_r = tl.fma(grad_other, paired, d_r)
+                    else:
+                        d_r += grad_other * paired
                 tl.store(DR + edge * (12 * C) + slot + lane, d_r, valid)
         else:
             rotated = _rotate_row(xs, w_block, o, rows, WIDTH)
@@ -130,22 +143,46 @@ def _validate(x, index, w, radial):
         raise ValueError(
             "Wigner and radial sizes must match the edge count and channels"
         )
-    _check_kernel_indices(index, x.shape[0])
+    return kernel_indices(index, x.shape[0])
 
 
-def _launch(x, index, w, radial, g0, g1, g2, dx, dw, dr, backward):
+def _large_grf_adjoint():
+    mode = os.environ.get("FAIRCHEM_XPU_WIGNER_GRFS", "auto")
+    if mode == "auto":
+        return False
+    if mode != "256":
+        raise ValueError("FAIRCHEM_XPU_WIGNER_GRFS must be auto or 256")
+    try:
+        from triton.backends.intel.compiler import XPUOptions
+    except ImportError:
+        XPUOptions = None
+    if not hasattr(XPUOptions, "grf_mode"):
+        raise RuntimeError("256 GRFs require Intel Triton with grf_mode support")
+    return True
+
+
+def _launch(x, index, w, radial, g0, g1, g2, dx, dw, dr, backward, fma="off"):
+    options = _fma_options(fma)
     edges, channels = w.shape[0], x.shape[2]
     if not edges:
         return
+    index = index.resolve_neg()
+    if index.stride(1) != 1:
+        index = index.contiguous()
+    index_stride = index.stride(0)
     block = triton.next_power_of_2(2 * channels)
     # B70 high-precision UMA-S uses 128 sphere channels. Fewer subgroups
     # per edge improve occupancy for its 256-lane endpoint pair.
     warps = 4
     if channels == 128:
         warps = 1 if backward else 2
+    large_grf = channels == 128 and backward and _large_grf_adjoint()
     block_shapes = ((0, 0, 1, 0), (1, 1, 3, 1), (2, 4, 5, 10))
     with torch.xpu.device(x.device):
         for degree, start, width, offset in block_shapes:
+            # Offline B70 disassembly shows fewer spills in this specialization.
+            # Keep the measured launch settings unless explicitly requested.
+            use_large = degree == 2 and large_grf
             _producer_block[(edges,)](
                 x,
                 index,
@@ -157,7 +194,7 @@ def _launch(x, index, w, radial, g0, g1, g2, dx, dw, dr, backward):
                 dx,
                 dw,
                 dr,
-                edges,
+                index_stride,
                 degree,
                 start,
                 width,
@@ -166,8 +203,8 @@ def _launch(x, index, w, radial, g0, g1, g2, dx, dw, dr, backward):
                 channels,
                 block,
                 backward,
-                num_warps=warps,
-                enable_fp_fusion=False,
+                num_warps=2 if use_large else warps,
+                **({"grf_mode": "256", **options} if use_large else options),
             )
 
 
@@ -175,18 +212,22 @@ def _launch(x, index, w, radial, g0, g1, g2, dx, dw, dr, backward):
     "fairchem_xpu::wigner_gather", mutates_args=(), device_types="xpu"
 )
 def gather(
-    x: torch.Tensor, index: torch.Tensor, w: torch.Tensor, radial: torch.Tensor
+    x: torch.Tensor,
+    index: torch.Tensor,
+    w: torch.Tensor,
+    radial: torch.Tensor,
+    fma: str = "off",
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     _require_strict_math()
-    _validate(x, index, w, radial)
-    x, index, w, radial = (a.resolve_neg().contiguous() for a in (x, index, w, radial))
+    index = _validate(x, index, w, radial)
+    x, w, radial = (a.resolve_neg().contiguous() for a in (x, w, radial))
     out = tuple(x.new_empty((w.shape[0], width * x.shape[2])) for width in (6, 8, 4))
-    _launch(x, index, w, radial, *out, x, w, radial, False)
+    _launch(x, index, w, radial, *out, x, w, radial, False, fma)
     return out
 
 
 @gather.register_fake
-def _fake_gather(x, index, w, radial):
+def _fake_gather(x, index, w, radial, fma="off"):
     return tuple(x.new_empty((w.shape[0], width * x.shape[2])) for width in (6, 8, 4))
 
 
@@ -201,9 +242,10 @@ def _adjoint(
     index: torch.Tensor,
     w: torch.Tensor,
     radial: torch.Tensor,
+    fma: str = "off",
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     _require_strict_math()
-    _validate(x, index, w, radial)
+    index = _validate(x, index, w, radial)
     if any(
         g.shape != (w.shape[0], width * x.shape[2])
         or g.dtype != x.dtype
@@ -211,16 +253,16 @@ def _adjoint(
         for g, width in zip((g0, g1, g2), (6, 8, 4))
     ):
         raise ValueError("invalid packed M-major gradients")
-    x, index, w, radial, g0, g1, g2 = (
-        a.resolve_neg().contiguous() for a in (x, index, w, radial, g0, g1, g2)
+    x, w, radial, g0, g1, g2 = (
+        a.resolve_neg().contiguous() for a in (x, w, radial, g0, g1, g2)
     )
     dx, dw, dr = torch.zeros_like(x), torch.empty_like(w), torch.empty_like(radial)
-    _launch(x, index, w, radial, g0, g1, g2, dx, dw, dr, True)
+    _launch(x, index, w, radial, g0, g1, g2, dx, dw, dr, True, fma)
     return dx, dw, dr
 
 
 @_adjoint.register_fake
-def _fake_adjoint(g0, g1, g2, x, index, w, radial):
+def _fake_adjoint(g0, g1, g2, x, index, w, radial, fma="off"):
     return tuple(
         torch.empty_like(a, memory_format=torch.contiguous_format)
         for a in (x, w, radial)
@@ -228,7 +270,8 @@ def _fake_adjoint(g0, g1, g2, x, index, w, radial):
 
 
 def _setup(ctx, inputs, output):
-    ctx.save_for_backward(*inputs)
+    ctx.save_for_backward(*inputs[:4])
+    ctx.fma = inputs[4]
 
 
 def _backward(ctx, g0, g1, g2):
@@ -236,8 +279,8 @@ def _backward(ctx, g0, g1, g2):
     if torch.is_grad_enabled():
         dx, dw, dr = producer_adjoint(g0, g1, g2, x, index, w, radial, x.shape[2])
     else:
-        dx, dw, dr = _adjoint(g0, g1, g2, x, index, w, radial)
-    return dx, None, dw, dr
+        dx, dw, dr = _adjoint(g0, g1, g2, x, index, w, radial, ctx.fma)
+    return dx, None, dw, dr, None
 
 
 gather.register_autograd(_backward, setup_context=_setup)

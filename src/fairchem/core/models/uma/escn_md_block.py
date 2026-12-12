@@ -186,7 +186,13 @@ class Edgewise(torch.nn.Module):
 
         if scatter_target is None:
             scatter_target = edge_index_local[1]
-        if self.activation_checkpoint_chunk_size is None:
+        # Merged portable inference can bound each SO(2) workspace while
+        # retaining its tape, or use the same tiles for recomputation.
+        tile = self.activation_checkpoint_chunk_size or getattr(self, "edge_tile", None)
+        if tile is None or (
+            self.activation_checkpoint_chunk_size is None
+            and edge_index_local.shape[1] <= tile
+        ):
             return self.forward_chunk(
                 x_full,
                 x.shape[0],
@@ -197,25 +203,16 @@ class Edgewise(torch.nn.Module):
                 scatter_target,
                 residual=residual,
             )
-        edge_index_partitions = edge_index_local.split(
-            self.activation_checkpoint_chunk_size, dim=1
-        )
-        scatter_target_partitions = scatter_target.split(
-            self.activation_checkpoint_chunk_size
-        )
-        wigner_partitions = wigner.split(self.activation_checkpoint_chunk_size, dim=0)
-        wigner_inv_partitions = wigner_inv_envelope.split(
-            self.activation_checkpoint_chunk_size, dim=0
-        )
-        x_edge_partitions = x_edge.split(self.activation_checkpoint_chunk_size, dim=0)
+        edge_index_partitions = edge_index_local.split(tile, dim=1)
+        scatter_target_partitions = scatter_target.split(tile)
+        wigner_partitions = wigner.split(tile, dim=0)
+        wigner_inv_partitions = wigner_inv_envelope.split(tile, dim=0)
+        x_edge_partitions = x_edge.split(tile, dim=0)
         new_embedding = None
-        # when chunking, we need to keep track of the start index
-        # of the chunk and give this information to the mole layers
         ac_mole_start_idx = 0
 
         for idx in range(len(edge_index_partitions)):
-            chunk_embedding = torch.utils.checkpoint.checkpoint(
-                self.forward_chunk,
+            args = (
                 x_full,
                 x.shape[0],
                 x_edge_partitions[idx],
@@ -223,9 +220,16 @@ class Edgewise(torch.nn.Module):
                 wigner_partitions[idx],
                 wigner_inv_partitions[idx],
                 scatter_target_partitions[idx],
-                routes=_checkpoint_routes_for(self, ac_mole_start_idx),
-                use_reentrant=False,
             )
+            if self.activation_checkpoint_chunk_size is None:
+                chunk_embedding = self.forward_chunk(*args)
+            else:
+                chunk_embedding = torch.utils.checkpoint.checkpoint(
+                    self.forward_chunk,
+                    *args,
+                    routes=_checkpoint_routes_for(self, ac_mole_start_idx),
+                    use_reentrant=False,
+                )
             # Addition backward does not save its operands. This releases
             # each full-node chunk output instead of retaining up to nine
             # outputs and allocating their stack. Do not add in-place: a

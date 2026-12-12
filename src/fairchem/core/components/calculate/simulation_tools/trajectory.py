@@ -106,12 +106,16 @@ class TrajectoryFrame:
                 )
                 raise
 
-        # A molecule or partial cell can have energy and forces without a
-        # physical 3-D volume in which to define stress.
+        # ASE may complete missing cell vectors for other operations, but
+        # stress and its derived pressure require a real physical volume.
+        # This guards only the optional stress read; energy and force failures
+        # must still surface, including for invalid periodic geometries.
+        cell = atoms.cell.copy()
+        volume = cell.volume if np.isfinite(cell).all() else 0.0
         stress = (
-            None
-            if atoms.cell.rank < 3 or atoms.cell.volume == 0
-            else property_value("stress", atoms.get_stress)
+            property_value("stress", atoms.get_stress)
+            if np.isfinite(volume) and volume > 0
+            else None
         )
         energy = property_value("energy", atoms.get_potential_energy)
         forces = property_value("forces", atoms.get_forces)
@@ -154,10 +158,10 @@ class TrajectoryFrame:
         return cls(
             step=step,
             time=time,
-            atomic_numbers=atoms.get_atomic_numbers(),
-            positions=atoms.get_positions(),
-            cell=atoms.get_cell().array,
-            pbc=atoms.get_pbc(),
+            atomic_numbers=atoms.get_atomic_numbers().copy(),
+            positions=atoms.get_positions().copy(),
+            cell=cell.array,
+            pbc=np.array(atoms.get_pbc()),
             velocities=velocities,
             energy=energy,
             forces=forces,

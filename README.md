@@ -23,6 +23,8 @@
 `fairchem` is the [FAIR](https://ai.meta.com/research/) Chemistry's centralized repository of all its data, models,
 demos, and application efforts for materials science and quantum chemistry.
 
+[XeUMA の試験版と計測手順](benchmarks/xeuma/README.md)では、UMA-S の ASE インターフェース、FP32 の辺分割と再計算、B70 向け Wigner 実験、CPU での精度・速度をまとめています。
+
 <a id="dependencies"></a>
 
 ## 主な依存関係

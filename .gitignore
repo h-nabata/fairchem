@@ -147,3 +147,5 @@ _build
 
 # Numerical regression results and local candidate reports
 regression-artifacts/
+
+!benchmarks/xeuma/results/

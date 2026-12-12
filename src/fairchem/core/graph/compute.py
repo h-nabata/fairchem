@@ -682,7 +682,12 @@ def generate_graph(
         raise ValueError(f"Invalid radius_pbc version {radius_pbc_version}")
 
     frame = None
-    if radius_pbc_version in (1, 2):
+    if radius_pbc_version == 2 and neighbor_cache is None:
+        pbc = system_pbc_flags(data, pbc)
+        if validate_graph_geometry(data, _pbc_flags=pbc):
+            # Keep the differentiable frame outside the no_grad search.
+            frame = periodic_search_frame(data, pbc)
+    elif radius_pbc_version in (1, 2):
         flags = system_pbc_flags(data, pbc)
         if bool(flags.any()):
             validate_graph_geometry(data)
@@ -708,7 +713,8 @@ def generate_graph(
             enforce_max_neighbors_strictly,
             pbc=pbc,
             method=graph_search_method,
-            _frame=frame,
+            # Reuse validation even when no periodic frame was needed.
+            _frame=frame if frame is not None else (data.pos, None, None),
             _preserve_cell_order=preserve_cell_order,
         )
     else:
