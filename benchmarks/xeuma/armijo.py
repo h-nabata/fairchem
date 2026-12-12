@@ -1,4 +1,4 @@
-"""Time one C02 trial batch for water and compare with independent ASE E/F."""
+"""Time one C02 trial batch and compare with independent ASE E/F."""
 
 from __future__ import annotations
 
@@ -15,14 +15,14 @@ from xeuma.search import armijo_step
 from benchmarks.xeuma.bench import LIMITS, _digest, _input
 
 
-def run(model, device, repeats):
+def run(model, device, repeats, *, structure="benzene36"):
     if repeats < 1:
         raise ValueError("repeats must be positive")
     xpu = torch.device(device).type == "xpu"
     if xpu and torch.xpu.device_count() != 1:
         raise RuntimeError("isolate one idle XPU for this benchmark")
     calc = XeUMACalculator(model=model, device=device)
-    atoms = _input("water")
+    atoms = _input(structure)
     atoms.info.update(spin=1, charge=0)
     scales = (1.0, 0.5, 0.25, 1.5, 2.0)
     seed = 314159
@@ -84,7 +84,7 @@ def run(model, device, repeats):
                 and force_error <= LIMITS["forces"],
             }
         )
-    return {
+    report = {
         "scope": "One Armijo step with cached initial E/F and one batch of K trial E/F",
         "model_sha256": _digest(model),
         "torch": str(torch.__version__),
@@ -94,20 +94,31 @@ def run(model, device, repeats):
         "task": calc.task_name,
         "precision": "fp32",
         "seed": seed,
-        "water_positions_angstrom": atoms.positions.tolist(),
+        "structure": structure,
+        "natoms": len(atoms),
+        "positions_angstrom": atoms.positions.tolist(),
         "initial_energy_ev": initial,
         "direction_angstrom": direction.tolist(),
         "results": rows,
     }
+    if structure == "water":
+        report["water_positions_angstrom"] = report["positions_angstrom"]
+    return report
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", required=True, type=Path)
     parser.add_argument("--device", default="cpu")
+    parser.add_argument(
+        "--structure",
+        choices=("benzene36", "c60", "c120", "water"),
+        default="benzene36",
+        help="default: benzene36 (water reproduces the original benchmark)",
+    )
     parser.add_argument("--repeats", type=int, default=10)
     args = parser.parse_args()
-    report = run(args.model, args.device, args.repeats)
+    report = run(args.model, args.device, args.repeats, structure=args.structure)
     print(json.dumps(report, indent=2, allow_nan=False))
     if not all(row["within_A_limits"] for row in report["results"]):
         raise SystemExit("batched vs independent ASE difference exceeds A limits")

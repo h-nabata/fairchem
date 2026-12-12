@@ -5,20 +5,69 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import statistics
 import subprocess
 import sys
 from pathlib import Path
 
+MEDIUM = {
+    "benzene36": 36,
+    "c60": 60,
+    "si64": 64,
+    "rubrene": 70,
+    "c120": 120,
+    "valinomycin": 168,
+    "si216": 216,
+    "nacl288": 288,
+}
+LEGACY = (
+    "water",
+    "ammonia",
+    "benzene",
+    "si8",
+    "si64",
+    "si216",
+    "si1000",
+    "rubrene",
+    "valinomycin",
+    "cpp",
+)
+
 
 def cases(args):
-    yield "water", "water"
-    yield "ammonia", "ammonia"
-    yield "benzene", "benzene"
-    for n in (8, 64, 216, 1000):
-        yield f"si{n}", f"si{n}"
-    for name in ("rubrene", "valinomycin", "cpp"):
-        if path := getattr(args, name):
-            yield name, str(path)
+    for label in MEDIUM if args.suite == "medium" else LEGACY:
+        if label in ("rubrene", "valinomycin", "cpp"):
+            path = getattr(args, label)
+            if path is None:
+                continue
+            if args.suite == "medium":
+                from ase.io import read
+
+                frame = read(path)
+                if len(frame) != MEDIUM[label] or frame.pbc.any():
+                    raise ValueError(
+                        f"{label} requires a nonperiodic {MEDIUM[label]}-atom structure"
+                    )
+            structure = str(path.resolve())
+        else:
+            structure = label
+        yield label, structure, label.startswith(("si", "nacl"))
+
+
+def medium_metrics(summary):
+    # Give each structure one vote, independent of its cost or sample count.
+    ratios = {}
+    for label, row in summary.items():
+        n = row["contract"]["natoms"]
+        if not 30 <= n <= 300 or MEDIUM.get(label) != n:
+            raise ValueError(f"Unexpected medium system {label} ({n} atoms)")
+        ratios[label] = row["speedup"]
+    return {
+        "systems": list(ratios),
+        "geometric_mean_speedup": statistics.geometric_mean(ratios.values()),
+        "minimum_speedup": min(ratios.values()),
+        "slower_systems": [label for label, ratio in ratios.items() if ratio < 1],
+    }
 
 
 def summarize(before, after):
@@ -49,10 +98,15 @@ def summarize(before, after):
     }
 
 
-def main():
+def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", type=Path, required=True)
-    parser.add_argument("--cpp", type=Path, required=True)
+    parser.add_argument(
+        "--suite",
+        choices=("medium", "legacy"),
+        help="30 to 300 atoms by default, or the original size sweep with --cpp",
+    )
+    parser.add_argument("--cpp", type=Path, help="CPP input for the legacy sweep")
     parser.add_argument("--rubrene", type=Path)
     parser.add_argument("--valinomycin", type=Path)
     parser.add_argument("--out", type=Path, required=True)
@@ -62,7 +116,11 @@ def main():
         "--backend", choices=("shared", "checked", "graph"), default="shared"
     )
     parser.add_argument("--fma", choices=("off", "on", "explicit"), default="off")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
+    if args.suite is None:
+        args.suite = "legacy" if args.cpp else "medium"
+    if (args.suite == "legacy") != (args.cpp is not None):
+        parser.error("--cpp is required for legacy and excluded from medium")
     cpu = args.device == "cpu"
     if cpu:
         if (
@@ -76,12 +134,20 @@ def main():
             parser.error("the kernel options are XPU-only")
     elif args.baseline_src or (args.backend == "graph" and args.fma != "off"):
         parser.error("XPU comparisons use checked as reference, graph requires FMA off")
+    return args
+
+
+def main():
+    args = parse_args()
+    cpu = args.device == "cpu"
+    inputs = list(cases(args))
     args.out.mkdir(parents=True, exist_ok=False)
     summary = {}
-    for label, structure in cases(args):
-        periodic = label.startswith("si")
+    for label, structure, periodic in inputs:
         warmup, repeats = (4, 30)
-        if cpu:
+        if cpu and args.suite == "medium":
+            warmup, repeats = (2, 7)
+        elif cpu:
             warmup, repeats = {
                 "cpp": (1, 4),
                 "si216": (1, 4),
@@ -155,6 +221,10 @@ def main():
             json.loads((candidate / "bench.json").read_text()),
         )
         (args.out / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
+    if args.suite == "medium":
+        metrics = medium_metrics(summary)
+        (args.out / "medium.json").write_text(json.dumps(metrics, indent=2) + "\n")
+        print(json.dumps(metrics), flush=True)
 
 
 if __name__ == "__main__":
