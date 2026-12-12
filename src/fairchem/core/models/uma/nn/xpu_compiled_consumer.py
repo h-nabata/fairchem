@@ -163,9 +163,13 @@ def _edge_slabs_adjoint(
 
 
 def _validate(g0, g1, g2, w, target, nodes, channels):
-    edges = target.numel()
-    if not (0 < channels <= 256 and nodes >= 0) or target.ndim != 1:
+    if not (
+        0 < channels <= 256
+        and nodes >= 0
+        and (target.ndim == 1 or (target.ndim == 2 and target.shape[0] == 2))
+    ):
         raise ValueError("invalid node, edge or channel dimensions")
+    edges = target.shape[-1]
     if target.dtype not in (torch.int32, torch.int64) or target.device != g0.device:
         raise ValueError("indices must be integers on the feature device")
     if (
@@ -178,7 +182,8 @@ def _validate(g0, g1, g2, w, target, nodes, channels):
         )
     ):
         raise ValueError("invalid l=2 Wigner or packed M-major features")
-    return kernel_indices(target, nodes)
+    index = kernel_indices(target, nodes)
+    return index[1] if index.ndim == 2 else index
 
 
 @torch.library.custom_op(
@@ -279,6 +284,8 @@ def _setup(ctx, inputs, output):
 def _backward(ctx, grad):
     g0, g1, g2, w, target = ctx.saved_tensors
     if torch.is_grad_enabled():
+        if target.ndim == 2:
+            target = kernel_indices(target, grad.shape[0])[1]
         grads = consumer_adjoint(grad, g0, g1, g2, w, target, ctx.channels)
     else:
         grads = _adjoint(grad, g0, g1, g2, w, target, ctx.channels, ctx.fma)
