@@ -36,6 +36,7 @@ from fairchem.core.models.uma.nn.xpu_compiled_producer import (
     _xe_producer_adjoint,
 )
 from fairchem.core.models.uma.nn.xpu_so2 import _xe_so2_mm
+from fairchem.core.models.uma.nn.xpu_so2_gate import _gate_backward, _gate_forward
 from fairchem.core.models.uma.nn.xpu_wigner_kernels import _require_strict_math
 
 # Compiler properties from the fork's B70 Triton cache, driver 1.17.39395+13.
@@ -96,6 +97,9 @@ def _variants(sweep):
 
 
 def _xe_variants():
+    # The m=0 bias is an FP32 pointer for the fused SO(2) gate.
+    yield _gate_forward, 4, dict(BLOCK=128)
+    yield _gate_backward, 4, dict(BLOCK=128)
     yield _xe_scatter_adjoint, 1, {}
     for degree, start, width, offset in ((0, 0, 1, 0), (1, 1, 3, 1), (2, 4, 5, 10)):
         yield (
@@ -253,7 +257,7 @@ def main():
                         kernel=fn.__name__,
                         channels="" if gemm else 128,
                         degree=constants.get("DEGREE", ""),
-                        backward=constants.get("ADJOINT", True),
+                        backward=constants.get("ADJOINT", fn is not _gate_forward),
                         num_warps=warps,
                         grf_mode=grf,
                         fma="off",

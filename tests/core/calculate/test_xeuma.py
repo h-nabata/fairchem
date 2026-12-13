@@ -232,3 +232,27 @@ def test_sweep_rejects_unpaired_timing():
     ):
         with pytest.raises(ValueError, match="Inconsistent"):
             summarize(report, {**report, **invalid})
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "expected"),
+    [
+        ({}, True),
+        ({"so2_fusion": False}, False),
+        ({"compile": True}, False),
+        ({"compile": True, "so2_fusion": True}, True),
+        ({"xe_kernels": "wigner"}, False),
+        ({"xe_kernels": "wigner", "so2_fusion": True}, True),
+        ({"xe_kernels": "off"}, False),
+        ({"device": "cpu"}, False),
+    ],
+)
+def test_so2_fusion_is_automatic_only_for_auto_on_b70(
+    requests, monkeypatch, kwargs, expected
+):
+    pytest.importorskip("triton.backends.intel.compiler")
+    monkeypatch.setattr(torch.xpu, "is_available", lambda: True)
+    monkeypatch.setattr(torch.xpu, "get_device_name", lambda _: "Intel Arc Pro B70")
+    calc = XeUMACalculator(**kwargs)
+    assert calc.so2_fusion is expected
+    assert not requests

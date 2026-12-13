@@ -78,6 +78,9 @@ def compare(values, reference, natoms):
 
 def run(args):
     xe_kernels = getattr(args, "xe_kernels", None)
+    so2_fusion = getattr(args, "so2_fusion", None)
+    if args.backend == "fork" and so2_fusion:
+        raise ValueError("fork does not support --so2-fusion")
     if args.backend == "fork" and xe_kernels not in (None, "off"):
         raise ValueError("fork only supports --xe-kernels off")
     device = torch.device(args.device)
@@ -164,6 +167,8 @@ def run(args):
         # Keep the checkout's own default, including older calculators that
         # predate this keyword, when the benchmark specifies no policy.
         kernel_options = {} if xe_kernels is None else {"xe_kernels": xe_kernels}
+        if so2_fusion is not None:
+            kernel_options["so2_fusion"] = so2_fusion
         calc = XeUMACalculator(
             model=args.model,
             device=str(device),
@@ -226,6 +231,7 @@ def run(args):
         "threads": torch.get_num_threads(),
         "backend": getattr(calc, "backend", "fork"),
         "xe_kernels": getattr(calc, "xe_kernels", "off"),
+        "so2_fusion": getattr(calc, "so2_fusion", False),
         "last_xe_calls": dict(getattr(calc, "last_xe_calls", {})),
         "precision": args.precision,
         "compile": args.compile,
@@ -301,6 +307,11 @@ def main():
         "--xe-kernels",
         choices=("off", "so2", "wigner", "all", "auto"),
         help="Xe kernel policy (default follows the calculator)",
+    )
+    parser.add_argument(
+        "--so2-fusion",
+        action=argparse.BooleanOptionalAction,
+        help="Override automatic fusion of the SO(2) projection bias and inter-layer gate",
     )
     parser.add_argument("--precision", default="fp32")
     parser.add_argument("--compile", action="store_true")

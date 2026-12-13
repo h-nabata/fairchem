@@ -13,8 +13,11 @@ import xeuma
 from benchmarks.xeuma import bench
 
 
+@pytest.mark.parametrize("fusion", [None, False, True])
 @pytest.mark.parametrize("mode", [None, "off", "so2", "wigner", "all", "auto"])
-def test_cli_records_resolved_policy_and_final_calls(mode, monkeypatch, tmp_path):
+def test_cli_records_resolved_policy_and_final_calls(
+    mode, fusion, monkeypatch, tmp_path
+):
     model = tmp_path / "model.pt"
     model.touch()
     out = tmp_path / "output"
@@ -31,6 +34,8 @@ def test_cli_records_resolved_policy_and_final_calls(mode, monkeypatch, tmp_path
     ]
     if mode is not None:
         argv.extend(["--xe-kernels", mode])
+    if fusion is not None:
+        argv.append("--so2-fusion" if fusion else "--no-so2-fusion")
     monkeypatch.setattr(sys, "argv", argv)
     selected = "wigner" if mode in (None, "auto") else mode
     counts = {}
@@ -45,6 +50,10 @@ def test_cli_records_resolved_policy_and_final_calls(mode, monkeypatch, tmp_path
         return np.zeros_like(atoms.positions)
 
     def calculator(**kwargs):
+        if fusion is None:
+            assert "so2_fusion" not in kwargs
+        else:
+            assert kwargs["so2_fusion"] is fusion
         if mode is None:
             assert "xe_kernels" not in kwargs
         else:
@@ -52,6 +61,7 @@ def test_cli_records_resolved_policy_and_final_calls(mode, monkeypatch, tmp_path
         return SimpleNamespace(
             backend="checked",
             xe_kernels=selected,
+            so2_fusion=bool(fusion),
             last_xe_calls=counts,
             reset=lambda: None,
             graph_counts=dict,
@@ -63,6 +73,7 @@ def test_cli_records_resolved_policy_and_final_calls(mode, monkeypatch, tmp_path
     bench.main()
     report = json.loads((out / "bench.json").read_text())
     assert calls == [60, 60, 60]
+    assert report["so2_fusion"] is bool(fusion)
     assert report["xe_kernels"] == selected
     assert report["last_xe_calls"] == counts
 

@@ -11,50 +11,13 @@ import torch
 from torch import Tensor
 from torch.library import triton_op, wrap_triton
 
+from fairchem.core.models.uma.nn.activation import _packed_gate_differentiable_backward
 from fairchem.core.models.uma.triton.kernels import (
     packed_gate_bwd_kernel,
     packed_gate_fwd_kernel,
 )
 
 _PACKED_GATE_GRID_E_STRIDE = 131072
-
-
-def _packed_gate_differentiable_backward(
-    gy0: Tensor,
-    gy1: Tensor,
-    gy2: Tensor,
-    x0_full: Tensor,
-    x1: Tensor,
-    x2: Tensor,
-    channels: int,
-) -> tuple[Tensor, Tensor, Tensor]:
-    gate0, gate1 = x0_full[:, : 2 * channels].sigmoid().split(channels, dim=1)
-    scalar, x0_l1, x0_l2 = x0_full[:, 2 * channels :].split(channels, dim=1)
-    gy0_scalar, gy0_l1, gy0_l2 = gy0.split(channels, dim=1)
-    gy1_0, gy1_1, gy1_2, gy1_3 = gy1.split(channels, dim=1)
-    x1_0, x1_1, x1_2, x1_3 = x1.split(channels, dim=1)
-    gy2_0, gy2_1 = gy2.split(channels, dim=1)
-    x2_0, x2_1 = x2.split(channels, dim=1)
-
-    scalar_sigmoid = scalar.sigmoid()
-    scalar_grad = gy0_scalar * scalar_sigmoid * (1.0 + scalar * (1.0 - scalar_sigmoid))
-    gate0_grad = gy0_l1 * x0_l1 + gy1_0 * x1_0 + gy1_2 * x1_2
-    gate1_grad = (
-        gy0_l2 * x0_l2 + gy1_1 * x1_1 + gy1_3 * x1_3 + gy2_0 * x2_0 + gy2_1 * x2_1
-    )
-    gx0_full = torch.cat(
-        (
-            gate0_grad * gate0 * (1.0 - gate0),
-            gate1_grad * gate1 * (1.0 - gate1),
-            scalar_grad,
-            gy0_l1 * gate0,
-            gy0_l2 * gate1,
-        ),
-        dim=1,
-    )
-    gx1 = gy1 * torch.cat((gate0, gate1, gate0, gate1), dim=1)
-    gx2 = gy2 * torch.cat((gate1, gate1), dim=1)
-    return gx0_full, gx1, gx2
 
 
 def _validate_inputs(x0_full: Tensor, x1: Tensor, x2: Tensor, channels: int) -> None:
