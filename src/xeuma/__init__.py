@@ -56,8 +56,9 @@ class XeUMACalculator(FAIRChemCalculator):
     experimental packed GEMM alone, and 'all' includes both. last_xe_calls
     reports operations executed during the latest uncached evaluation.
 
-    On B70, automatic kernel selection also fuses the gate between the
-    two SO(2) projections. Set so2_fusion=False to disable just this step.
+    On B70, automatic eager inference fuses the gate between the two SO(2)
+    projections. Set so2_fusion=False to disable just this step. Compiled
+    inference keeps the previous gate unless so2_fusion=True is requested.
     An explicit xe_kernels choice preserves its original behavior unless
     so2_fusion=True is also requested with xe_kernels='wigner'.
     """
@@ -114,7 +115,9 @@ class XeUMACalculator(FAIRChemCalculator):
         automatic = xe_kernels == "auto"
         xe_kernels = _resolve_xe_kernels(xe_kernels, device, backend, fma, three_m)
         if so2_fusion is None:
-            so2_fusion = automatic and xe_kernels == "wigner"
+            # The compiled graph already fuses much of the gate. On B70
+            # replacing it increased latency for smaller edge sets.
+            so2_fusion = automatic and not compile and xe_kernels == "wigner"
         if not isinstance(so2_fusion, bool):
             raise TypeError("so2_fusion must be boolean or None")
         if so2_fusion and xe_kernels != "wigner":

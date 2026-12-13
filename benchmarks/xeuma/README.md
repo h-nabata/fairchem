@@ -1,5 +1,7 @@
 # XeUMA 試験版と測定記録
 
+[SO(2) 行列積間のバイアス・ゲート融合と B70 実測](PHASE4.md)　FP32 の行列積を保ち、順伝播・逆伝播の起動回数を削減した。通常実行と `torch.compile` の系別の結果を掲載。
+
 [Xe 専用 Wigner 逆伝播と SO(2) 行列積の B70 検証結果](PHASE3.md)　既存の Python・ASE インターフェースから FP32 経路を選択できる。
 
 [Phase 1A・1B・2 の B70 検証結果](PHASE12.md)　FP32、36〜288 原子の分子・結晶 8 系で通常実行とコンパイル実行を個別に比較した。
@@ -31,7 +33,8 @@ print(energy, forces, atoms.calc.last_validation)
 
 - 既定ではエネルギーを先に要求しても力まで一度に計算する。同じ構造の二度目の要求では ASE の結果を使う。エネルギーのみの場合は `joint_forces=False` を指定する。
 - FP32 の `auto` は CPU で `portable`、XPU で `shared` を選ぶ。XPU の `checked` は各演算で検査する対照群。`portable` は微分可能な PyTorch 版、`general` は汎用実装。`compile=True` はモデルのコンパイルを指定する。専用 Wigner は `compile=False` でも使用可能。
-- `xe_kernels="auto"` は B70 の FP32・`shared`・Wigner FMA 無効・3M 無効のときに専用 Wigner 逆伝播を選ぶ。`"off"` で従来の演算に戻る。`"wigner"`、`"so2"`、`"all"` は個別に検証するための指定。専用 SO(2) 行列積は実験用。`atoms.calc.xe_kernels` は選択結果、`atoms.calc.last_xe_calls` は直近の実計算での呼び出し回数を示す。
+- `xe_kernels="auto"` は B70 の FP32・`shared`・Wigner FMA 無効・3M 無効のときに専用 Wigner 逆伝播を選び、通常実行では SO(2) のゲートも融合する。`"off"` で従来の演算に戻る。`"wigner"`、`"so2"`、`"all"` は個別に検証するための指定。専用 SO(2) 行列積は実験用。`atoms.calc.xe_kernels` は選択結果、`atoms.calc.last_xe_calls` は直近の実計算での呼び出し回数を示す。
+- `so2_fusion=False` はゲート融合だけを無効にする。`compile=True` は従来の処理が既定で、`so2_fusion=True` で融合を選択できる。従来どおり `xe_kernels="wigner"` を明示した場合もゲート融合は無効で、併用するには `so2_fusion=True` を指定する。融合時の `last_xe_calls` の `gate` と `gate_dx` はそれぞれ順伝播・逆伝播の実行回数。
 - `backend="graph"` は XPU の既存の数値ブロック再生を選ぶ。捕捉に対応した PyTorch 経路を使い、辺分割との併用は無効。`graph_counts()` で呼び出し、捕捉、失敗、再生を確認できる。近接探索から力の出力までの全体の捕捉は未実装。
 - `edge_chunk_size` は辺数のパディング単位。`edge_tile` は各層で一度に扱う辺の上限。`recompute="none"` は逆伝播用の中間値を保存、`"alternate"` は第 0、2、… 層で再計算、`"all"` は全層で再計算する。CPU の通常の FP32 eager 推論は auto で 2,048 辺を超える場合に分割する。XPU は既定では分割しない。
 - `neighbor_skin` は既存の候補近接リスト用の余裕幅（Å）。距離や特徴量の再計算は継続する。`hessian=True` はタスクの Hessian を有効にし、高階微分の要求時は PyTorch の Wigner 演算を使う。
