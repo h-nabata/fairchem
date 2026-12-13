@@ -14,6 +14,7 @@ from fairchem.core.models.uma.nn.so2_layers import SO2_m_Conv_Block
 from fairchem.core.models.uma.nn.wigner_topology import wigner_prediction
 from fairchem.core.models.uma.nn.xe_kernels import (
     record_xe_call,
+    use_so2_fusion,
     use_xe_so2,
     use_xe_wigner,
     xe_prediction,
@@ -27,6 +28,9 @@ from fairchem.core.models.uma.nn.xe_kernels import (
         dict(backend="portable", xe_kernels="so2"),
         dict(backend="graph", xe_kernels="all"),
         dict(xe_kernels="unknown"),
+        dict(device="cpu", so2_fusion=True),
+        dict(xe_kernels="off", so2_fusion=True),
+        dict(xe_kernels="all", so2_fusion=True),
         dict(precision="bf16", xe_kernels="so2"),
         dict(three_m=True, xe_kernels="so2"),
         dict(fma="on", xe_kernels="wigner"),
@@ -38,7 +42,7 @@ def test_incompatible_selection_before_loading(monkeypatch, kwargs):
         "get_predict_unit",
         lambda *a, **k: pytest.fail("unexpected model I/O"),
     )
-    with pytest.raises(ValueError, match="Xe kernels|xe_kernels"):
+    with pytest.raises(ValueError, match="Xe kernels|xe_kernels|so2_fusion"):
         XeUMACalculator(**kwargs)
 
 
@@ -47,23 +51,29 @@ def test_nested_and_concurrent_modes():
         return use_xe_wigner(), use_xe_so2()
 
     assert policy() == (False, False)
-    with xe_prediction("wigner") as parent:
+    assert not use_so2_fusion()
+    with xe_prediction("wigner", fusion=True) as parent:
+        assert use_so2_fusion()
         assert policy() == (True, False)
         record_xe_call("consumer")
         with ThreadPoolExecutor(1) as pool:
             assert pool.submit(policy).result() == (False, False)
+            assert not pool.submit(use_so2_fusion).result()
         with (
             pytest.raises(ValueError, match="interrupted"),
             xe_prediction("so2") as child,
         ):
+            assert not use_so2_fusion()
             record_xe_call("so2")
             assert policy() == (False, True)
             raise ValueError("interrupted")
         assert policy() == (True, False)
+        assert use_so2_fusion()
         assert child["so2"] == 1
         assert parent["so2"] == 0
         assert parent["consumer"] == 1
         assert child["consumer"] == 0
+    assert not use_so2_fusion()
     assert policy() == (False, False)
 
 
@@ -71,11 +81,13 @@ def test_nested_and_concurrent_modes():
 def test_higher_derivatives_use_reference(monkeypatch, prop):
     calc = XeUMACalculator.__new__(XeUMACalculator)
     calc.xe_kernels = "all"
+    calc.so2_fusion = True
     calc.joint_forces = False
     calc._mode = "shared"
     calc.fma = "off"
 
     def check(*args):
+        assert use_so2_fusion() == (prop == "forces")
         assert use_xe_wigner() == use_xe_so2() == (prop == "forces")
 
     monkeypatch.setattr(FAIRChemCalculator, "_calculate", check)

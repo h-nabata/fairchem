@@ -37,6 +37,7 @@ from fairchem.core.models.uma.nn.mole import (
 from fairchem.core.models.uma.nn.so2_layers import SO2_Convolution
 from fairchem.core.models.uma.nn.so3_layers import SO3_Linear
 from fairchem.core.models.uma.nn.unified_radial import RadialProjection
+from fairchem.core.models.uma.nn.xe_kernels import use_so2_fusion
 
 if TYPE_CHECKING:
     from fairchem.core.models.uma.common.so3 import CoefficientMapping, SO3_Grid
@@ -329,12 +330,20 @@ class Edgewise(torch.nn.Module):
                 x_full, edge_index, wigner, x_edge, sphere_channels
             )
         if self.act_type == "gate":
-            x0, x1, x2 = self.so2_conv_1.gemm_outputs_from_packed(
-                m0_buf, m1_buf, m2_buf
-            )
-            x_blocks = self.backend.gate_activation(
-                x0, x1, x2, self.hidden_channels, self.act
-            )
+            x_blocks = None
+            if m0_buf.device.type == "xpu" and use_so2_fusion():
+                from .nn.xpu_so2_gate import project_and_gate
+
+                x_blocks = project_and_gate(
+                    self.so2_conv_1, self.act, m0_buf, m1_buf, m2_buf
+                )
+            if x_blocks is None:
+                x0, x1, x2 = self.so2_conv_1.gemm_outputs_from_packed(
+                    m0_buf, m1_buf, m2_buf
+                )
+                x_blocks = self.backend.gate_activation(
+                    x0, x1, x2, self.hidden_channels, self.act
+                )
             g0, g1, g2 = self.so2_conv_2.gemms_from_blocks(x_blocks)
         else:
             x_message, x_0_gating = self.so2_conv_1.gemms_from_packed(

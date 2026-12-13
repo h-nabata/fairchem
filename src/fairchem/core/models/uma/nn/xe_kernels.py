@@ -10,6 +10,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 
 _POLICY = ContextVar("xe_kernel_policy", default="off")
+_FUSION = ContextVar("xe_so2_fusion", default=False)
 _COUNTS = ContextVar("xe_kernel_counts", default=None)
 
 
@@ -21,18 +22,25 @@ def use_xe_so2() -> bool:
     return _POLICY.get() in ("so2", "all")
 
 
+def use_so2_fusion() -> bool:
+    return _FUSION.get()
+
+
 def record_xe_call(name: str) -> None:
     counts = _COUNTS.get()
     if counts is not None:
-        counts[name] += 1
+        counts[name] = counts.get(name, 0) + 1
 
 
 @contextmanager
-def xe_prediction(mode: str):
+def xe_prediction(mode: str, *, fusion: bool = False):
     """Pair with wigner_prediction to keep the adjoint on this thread."""
     if mode not in ("off", "so2", "wigner", "all"):
         raise ValueError("unknown Xe kernel selection")
     counts = dict(so2=0, so2_dx=0, producer=0, consumer=0)
+    if fusion:
+        counts.update(gate=0, gate_dx=0)
+    gate = _FUSION.set(fusion)
     policy = _POLICY.set(mode)
     calls = _COUNTS.set(counts)
     try:
@@ -40,3 +48,4 @@ def xe_prediction(mode: str):
     finally:
         _COUNTS.reset(calls)
         _POLICY.reset(policy)
+        _FUSION.reset(gate)

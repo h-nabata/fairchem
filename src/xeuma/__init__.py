@@ -55,6 +55,11 @@ class XeUMACalculator(FAIRChemCalculator):
     FP32 on B70. 'off' restores the previous kernels. 'so2' selects the
     experimental packed GEMM alone, and 'all' includes both. last_xe_calls
     reports operations executed during the latest uncached evaluation.
+
+    On B70, automatic kernel selection also fuses the gate between the
+    two SO(2) projections. Set so2_fusion=False to disable just this step.
+    An explicit xe_kernels choice preserves its original behavior unless
+    so2_fusion=True is also requested with xe_kernels='wigner'.
     """
 
     def __init__(
@@ -75,6 +80,7 @@ class XeUMACalculator(FAIRChemCalculator):
         joint_forces: bool = True,
         hessian: bool = False,
         xe_kernels: str = "auto",
+        so2_fusion: bool | None = None,
     ):
         if not all(isinstance(flag, bool) for flag in (three_m, joint_forces, hessian)):
             raise TypeError("three_m, joint_forces and hessian must be boolean")
@@ -105,7 +111,15 @@ class XeUMACalculator(FAIRChemCalculator):
             raise ValueError("graph requires XPU and untiled message passing")
         if backend in ("shared", "checked") and kind != "xpu":
             raise ValueError("compiled Wigner kernels require XPU")
+        automatic = xe_kernels == "auto"
         xe_kernels = _resolve_xe_kernels(xe_kernels, device, backend, fma, three_m)
+        if so2_fusion is None:
+            so2_fusion = automatic and xe_kernels == "wigner"
+        if not isinstance(so2_fusion, bool):
+            raise TypeError("so2_fusion must be boolean or None")
+        if so2_fusion and xe_kernels != "wigner":
+            raise ValueError("so2_fusion requires the FP32 Xe Wigner path")
+        self.so2_fusion = so2_fusion
         self.xe_kernels = xe_kernels
         self.last_xe_calls = {}
         edge_tile = validate_checkpoint_chunk_size(edge_tile)
@@ -121,7 +135,9 @@ class XeUMACalculator(FAIRChemCalculator):
         self.fma = fma
         self.joint_forces = joint_forces
         self.last_validation = {}
-        with wigner_prediction(self._mode, fma), xe_prediction(xe_kernels):
+        with wigner_prediction(self._mode, fma), xe_prediction(
+            xe_kernels, fusion=so2_fusion
+        ):
             settings = replace(
                 inference_settings_high_precision(),
                 execution_mode="general"
@@ -144,6 +160,9 @@ class XeUMACalculator(FAIRChemCalculator):
                 from fairchem.core.models.uma.nn import (
                     xpu_compiled_producer,  # noqa: F401
                 )
+
+                if so2_fusion:
+                    from fairchem.core.models.uma.nn import xpu_so2_gate  # noqa: F401
 
                 if xe_kernels in ("so2", "all"):
                     from fairchem.core.models.uma.nn import xpu_so2  # noqa: F401
@@ -194,7 +213,8 @@ class XeUMACalculator(FAIRChemCalculator):
         with (
             wigner_prediction(mode, fma) as state,
             xe_prediction(
-                "off" if higher else getattr(self, "xe_kernels", "off")
+                "off" if higher else getattr(self, "xe_kernels", "off"),
+                fusion=not higher and getattr(self, "so2_fusion", False),
             ) as calls,
         ):
             super()._calculate(atoms, properties, system_changes)
