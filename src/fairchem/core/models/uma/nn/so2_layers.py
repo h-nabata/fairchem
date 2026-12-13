@@ -23,6 +23,7 @@ from .unified_radial import (
     _tensor_cache_key,
     _wait_cache_event,
 )
+from .xe_kernels import use_xe_so2
 
 if TYPE_CHECKING:
     from fairchem.core.models.uma.common.so3 import CoefficientMapping
@@ -248,6 +249,27 @@ class SO2_m_Conv_Block(torch.nn.Module):
 
     def packed_linear(self, x):
         if not getattr(self, "compact_weights", False):
+            if (
+                x.device.type == "xpu"
+                and use_xe_so2()
+                and not self.training
+                and not getattr(self, "three_m", False)
+                and type(self.fc) is Linear
+                and self.fc.bias is None
+                and not self.fc.weight.requires_grad
+                and x.dtype == self.fc.weight.dtype == torch.float32
+                and x.device == self.fc.weight.device
+                and x.ndim == 2
+                and self.fc.weight.is_contiguous()
+                and self.in_size % 32 == self.out_channels_half % 32 == 0
+                and not torch.is_autocast_enabled("xpu")
+                and not torch.are_deterministic_algorithms_enabled()
+                and not torch._C._are_functorch_transforms_active()
+                and torch.autograd.forward_ad._current_level < 0
+            ):
+                from .xpu_so2 import packed_mm
+
+                return packed_mm(x, self.fc.weight)
             if (
                 getattr(self, "three_m", False)
                 and not self.training

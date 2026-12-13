@@ -77,6 +77,9 @@ def compare(values, reference, natoms):
 
 
 def run(args):
+    xe_kernels = getattr(args, "xe_kernels", None)
+    if args.backend == "fork" and xe_kernels not in (None, "off"):
+        raise ValueError("fork only supports --xe-kernels off")
     device = torch.device(args.device)
     xpu = device.type == "xpu"
     if xpu and torch.xpu.device_count() != 1:
@@ -158,6 +161,9 @@ def run(args):
     else:
         from xeuma import XeUMACalculator
 
+        # Keep the checkout's own default, including older calculators that
+        # predate this keyword, when the benchmark specifies no policy.
+        kernel_options = {} if xe_kernels is None else {"xe_kernels": xe_kernels}
         calc = XeUMACalculator(
             model=args.model,
             device=str(device),
@@ -173,6 +179,7 @@ def run(args):
             joint_forces=False,
             edge_tile=args.edge_tile,
             recompute=args.recompute,
+            **kernel_options,
         )
     atoms.calc = calc
     sync()
@@ -218,6 +225,8 @@ def run(args):
         "device": str(device),
         "threads": torch.get_num_threads(),
         "backend": getattr(calc, "backend", "fork"),
+        "xe_kernels": getattr(calc, "xe_kernels", "off"),
+        "last_xe_calls": dict(getattr(calc, "last_xe_calls", {})),
         "precision": args.precision,
         "compile": args.compile,
         "edge_chunk_size": args.edge_chunk_size,
@@ -288,6 +297,11 @@ def main():
     parser.add_argument("--device", default="cpu")
     parser.add_argument("--properties", choices=PROPERTIES, default="ef")
     parser.add_argument("--backend", default="auto")
+    parser.add_argument(
+        "--xe-kernels",
+        choices=("off", "so2", "wigner", "all", "auto"),
+        help="Xe kernel policy (default follows the calculator)",
+    )
     parser.add_argument("--precision", default="fp32")
     parser.add_argument("--compile", action="store_true")
     parser.add_argument("--edge-chunk-size", type=int)
