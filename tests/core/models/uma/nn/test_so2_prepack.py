@@ -17,6 +17,16 @@ from fairchem.core.models.uma.nn.so2_layers import (
 from fairchem.core.models.uma.nn.xe_kernels import xe_prediction
 
 
+@pytest.fixture(autouse=True)
+def _isolate_projection_backends():
+    # Each probe supplies a distinct compiler backend for the same method.
+    # Keep its guard cache local to the test without changing Dynamo limits.
+    code = SO2_m_Conv_Block.packed_linear.__code__
+    torch._dynamo.reset_code(code)
+    yield
+    torch._dynamo.reset_code(code)
+
+
 def _backbone():
     model = nn.Module()
     model.blocks = nn.ModuleList([nn.Module()])
