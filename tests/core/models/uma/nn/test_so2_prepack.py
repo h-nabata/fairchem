@@ -204,3 +204,35 @@ def test_prepacked_graph_reusable_across_same_shape_models():
             with prepared_so2_weights(model):
                 torch.testing.assert_close(run(order, x), x @ order._make_w_block().T)
     assert len(graphs) == 1
+
+
+def test_compiled_prepack_yields_to_weight_updating_hook():
+    model = _backbone()
+    order = model.blocks[0].edge_wise.so2_conv_1.so2_m_conv[0]
+    run, packed = _compile(order.packed_linear)
+
+    class Wrapper(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.backbone = model
+
+        def forward(self, x):
+            return run(x)
+
+    wrapper = Wrapper()
+    x = torch.randn(577, 1024)
+    with xe_prediction("wigner", prepack=True):
+        with prepared_so2_weights(model, model=wrapper):
+            ref = wrapper(x)
+
+        def change_weight(module, inputs):
+            order.fc.weight.neg_()
+
+        with (
+            wrapper.register_forward_pre_hook(change_weight),
+            prepared_so2_weights(model, model=wrapper),
+        ):
+            torch.testing.assert_close(wrapper(x), -ref)
+        with prepared_so2_weights(model, model=wrapper):
+            torch.testing.assert_close(wrapper(x), -ref)
+    assert packed == [False, True, False]

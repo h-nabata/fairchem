@@ -1616,7 +1616,9 @@ class MLIPPredictUnit(PredictUnit[AtomicData], MLIPPredictUnitProtocol):
             if use_so2_prepack():
                 from fairchem.core.models.uma.nn.so2_layers import prepared_so2_weights
 
-                packed_context = prepared_so2_weights(self.model.module.backbone)
+                packed_context = prepared_so2_weights(
+                    self.model.module.backbone, model=self.model
+                )
         with (
             inference_context,
             precision_context,

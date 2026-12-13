@@ -34,10 +34,22 @@ if TYPE_CHECKING:
 _PACK_DEPTH = ContextVar("uma_so2_prepack_depth", default=0)
 
 
-def _eligible_so2_orders(backbone):
+def _has_forward_hooks(model):
+    # A hook anywhere in the tree can change or replace a parameter between
+    # preparation and a projection. Keep the original live-weight graph then.
+    if (
+        nn.modules.module._global_forward_pre_hooks
+        or nn.modules.module._global_forward_hooks
+    ):
+        return True
+    return any(m._forward_pre_hooks or m._forward_hooks for m in model.modules())
+
+
+def _eligible_so2_orders(backbone, model):
     if (
         torch._C._are_functorch_transforms_active()
         or torch.autograd.forward_ad._current_level >= 0
+        or _has_forward_hooks(model)
     ):
         return
     for block in getattr(backbone, "blocks", ()):
@@ -59,7 +71,7 @@ def _eligible_so2_orders(backbone):
 
 
 @contextmanager
-def prepared_so2_weights(backbone):
+def prepared_so2_weights(backbone, *, model=None):
     """Validate the frozen GEMM operands outside the compiled graph.
 
     Keep the selection local to the current prediction, including nested
@@ -70,7 +82,9 @@ def prepared_so2_weights(backbone):
     token = _PACK_DEPTH.set(depth)
     scopes = []
     try:
-        for order in _eligible_so2_orders(backbone):
+        for order in _eligible_so2_orders(
+            backbone, backbone if model is None else model
+        ):
             order.block_weight()
             # The predictor serializes its own model. Restore each marker
             # even when a nested model or the compiled graph raises.
