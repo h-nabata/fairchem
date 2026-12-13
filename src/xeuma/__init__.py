@@ -11,6 +11,7 @@ from fairchem.core import FAIRChemCalculator
 from fairchem.core.calculate import pretrained_mlip
 from fairchem.core.models.uma.nn.so2_layers import set_so2_three_m
 from fairchem.core.models.uma.nn.wigner_topology import wigner_prediction
+from fairchem.core.models.uma.nn.xe_kernels import xe_prediction
 from fairchem.core.units.mlip_unit.api.inference import (
     inference_settings_high_precision,
     validate_checkpoint_chunk_size,
@@ -19,6 +20,24 @@ from fairchem.core.units.mlip_unit.api.series_b import SeriesBSettings
 
 if TYPE_CHECKING:
     from pathlib import Path
+
+
+def _resolve_xe_kernels(mode, device, backend, fma, three_m):
+    compatible = backend in ("shared", "checked") and fma == "off" and not three_m
+    if mode == "auto":
+        if (
+            compatible
+            and backend == "shared"
+            and torch.xpu.is_available()
+            and "B70" in torch.xpu.get_device_name(device)
+        ):
+            return "wigner"
+        return "off"
+    if mode not in ("off", "so2", "wigner", "all"):
+        raise ValueError("xe_kernels must be auto, off, so2, wigner or all")
+    if mode != "off" and not compatible:
+        raise ValueError("Xe kernels require FP32 XPU with FMA and 3M disabled")
+    return mode
 
 
 class XeUMACalculator(FAIRChemCalculator):
@@ -31,6 +50,11 @@ class XeUMACalculator(FAIRChemCalculator):
     'graph' requests numeric block replay on XPU using capture-safe PyTorch.
     'portable' forces reference Wigner operations. 'general' uses the fork's
     general backend. Reduced GEMMs require an explicit precision selection.
+
+    xe_kernels='auto' enables the 128-channel Xe Wigner adjoints for shared
+    FP32 on B70. 'off' restores the previous kernels. 'so2' selects the
+    experimental packed GEMM alone, and 'all' includes both. last_xe_calls
+    reports operations executed during the latest uncached evaluation.
     """
 
     def __init__(
@@ -50,6 +74,7 @@ class XeUMACalculator(FAIRChemCalculator):
         three_m: bool = False,
         joint_forces: bool = True,
         hessian: bool = False,
+        xe_kernels: str = "auto",
     ):
         if not all(isinstance(flag, bool) for flag in (three_m, joint_forces, hessian)):
             raise TypeError("three_m, joint_forces and hessian must be boolean")
@@ -80,6 +105,9 @@ class XeUMACalculator(FAIRChemCalculator):
             raise ValueError("graph requires XPU and untiled message passing")
         if backend in ("shared", "checked") and kind != "xpu":
             raise ValueError("compiled Wigner kernels require XPU")
+        xe_kernels = _resolve_xe_kernels(xe_kernels, device, backend, fma, three_m)
+        self.xe_kernels = xe_kernels
+        self.last_xe_calls = {}
         edge_tile = validate_checkpoint_chunk_size(edge_tile)
         if recompute not in ("none", "all", "alternate"):
             raise ValueError("recompute must be none, all or alternate")
@@ -93,7 +121,7 @@ class XeUMACalculator(FAIRChemCalculator):
         self.fma = fma
         self.joint_forces = joint_forces
         self.last_validation = {}
-        with wigner_prediction(self._mode, fma):
+        with wigner_prediction(self._mode, fma), xe_prediction(xe_kernels):
             settings = replace(
                 inference_settings_high_precision(),
                 execution_mode="general"
@@ -116,6 +144,9 @@ class XeUMACalculator(FAIRChemCalculator):
                 from fairchem.core.models.uma.nn import (
                     xpu_compiled_producer,  # noqa: F401
                 )
+
+                if xe_kernels in ("so2", "all"):
+                    from fairchem.core.models.uma.nn import xpu_so2  # noqa: F401
 
             unit = pretrained_mlip.get_predict_unit(
                 str(model), device=device, inference_settings=settings, workers=1
@@ -160,6 +191,12 @@ class XeUMACalculator(FAIRChemCalculator):
             properties = (*properties, "forces")
         higher = "hessian" in properties or "hessian_vector_product" in properties
         mode, fma = ("reference", "off") if higher else (self._mode, self.fma)
-        with wigner_prediction(mode, fma) as state:
+        with (
+            wigner_prediction(mode, fma) as state,
+            xe_prediction(
+                "off" if higher else getattr(self, "xe_kernels", "off")
+            ) as calls,
+        ):
             super()._calculate(atoms, properties, system_changes)
+        self.last_xe_calls = calls
         self.last_validation = {"checks": state.checks, "hits": state.hits}

@@ -17,6 +17,7 @@ import triton.language as tl
 
 from .portable_wigner import producer_adjoint
 from .wigner_topology import kernel_indices
+from .xe_kernels import record_xe_call, use_xe_wigner
 from .xpu_compiled_consumer import _fma_options, _packed
 from .xpu_wigner_kernels import _require_strict_math
 
@@ -121,6 +122,97 @@ def _producer_block(
             tl.store(packed, rotated * scale, valid)
 
 
+@triton.jit
+def _add3(a, b, c, d, e, f):
+    return a + d, b + e, c + f
+
+
+@triton.jit
+def _add5(a, b, c, d, e, f, g, h, i, j):
+    return a + f, b + g, c + h, d + i, e + j
+
+
+@triton.jit
+def _xe_rotated(v, w, WIDTH: tl.constexpr, STRIDE: tl.constexpr):
+    # Use the pairwise sums of the padded degree reduction, without computing
+    # the three zero columns in degree 2. STRIDE selects W or W transpose.
+    terms = ()
+    for k in tl.static_range(WIDTH):
+        terms += (v[k] * tl.load(w + k * STRIDE),)
+    if WIDTH == 1:
+        return terms[0]
+    elif WIDTH == 3:
+        return (terms[0] + terms[1]) + terms[2]
+    else:
+        return ((terms[0] + terms[1]) + (terms[2] + terms[3])) + terms[4]
+
+
+@triton.jit(
+    do_not_specialize=["INDEX_STRIDE"], do_not_specialize_on_alignment=["INDEX_STRIDE"]
+)
+def _xe_producer_adjoint(
+    X,
+    INDEX,
+    W,
+    RADIAL,
+    G0,
+    G1,
+    G2,
+    DX,
+    DW,
+    DR,
+    INDEX_STRIDE,
+    DEGREE: tl.constexpr,
+    START: tl.constexpr,
+    WIDTH: tl.constexpr,
+    OFFSET: tl.constexpr,
+):
+    # UMA-S: one endpoint pair fills exactly 256 channels. Keeping rows in
+    # static tuples avoids the padded [8, 256] tensors of the generic adjoint.
+    edge = tl.program_id(0).to(tl.int64)
+    lane = tl.arange(0, 256)
+    src = tl.load(INDEX + edge).to(tl.int64)
+    dst = tl.load(INDEX + edge + INDEX_STRIDE).to(tl.int64)
+    node = (tl.where(lane < 128, src, dst) * 9 + START) * 128 + lane % 128
+    w = W + edge * 35 + OFFSET
+    features = ()
+    incoming = ()
+    weighted = ()
+    for k in tl.static_range(WIDTH):
+        features += (tl.load(X + node + k * 128),)
+        row = _slab(G0, G1, G2, edge, k + START, 256)
+        value = tl.load(row + lane)
+        incoming += (value,)
+        slot = _radial_slot(k, DEGREE)
+        scale = tl.load(RADIAL + edge * 1536 + slot * 256 + lane)
+        weighted += (value * scale,)
+
+    # Reduce a whole dW row in one operation. The components remain
+    # independent but the subgroups exchange all of them at one barrier set.
+    for i in tl.static_range(WIDTH):
+        contributions = ()
+        for j in tl.static_range(WIDTH):
+            contributions += (features[j] * weighted[i],)
+        if WIDTH == 5:
+            dw = tl.reduce(contributions, 0, _add5)
+        elif WIDTH == 3:
+            dw = tl.reduce(contributions, 0, _add3)
+        else:
+            dw = (tl.sum(contributions[0], 0),)
+        for j in tl.static_range(WIDTH):
+            tl.store(DW + edge * 35 + OFFSET + i * WIDTH + j, dw[j])
+        dx = _xe_rotated(weighted, w + i, WIDTH, WIDTH)
+        tl.atomic_add(DX + node + i * 128, dx, sem="relaxed")
+        if i <= DEGREE:
+            dr = incoming[i] * _xe_rotated(features, w + i * WIDTH, WIDTH, 1)
+            if i < DEGREE:
+                dr += incoming[WIDTH - 1 - i] * _xe_rotated(
+                    features, w + (WIDTH - 1 - i) * WIDTH, WIDTH, 1
+                )
+            slot = _radial_slot(i, DEGREE)
+            tl.store(DR + edge * 1536 + slot * 256 + lane, dr)
+
+
 def _validate(x, index, w, radial):
     if x.ndim != 3 or x.shape[1] != 9 or not 0 < x.shape[2] <= 256:
         raise ValueError(
@@ -179,6 +271,37 @@ def _launch(x, index, w, radial, g0, g1, g2, dx, dw, dr, backward, fma="off"):
     large_grf = channels == 128 and backward and _large_grf_adjoint()
     block_shapes = ((0, 0, 1, 0), (1, 1, 3, 1), (2, 4, 5, 10))
     with torch.xpu.device(x.device):
+        if (
+            channels == 128
+            and backward
+            and not large_grf
+            and fma == "off"
+            and use_xe_wigner()
+        ):
+            # B70, SIMD32: 1/2/4 subgroups keep all three degree blocks
+            # spill-free in the strict FP32 offline compilation.
+            for degree, start, width, offset in block_shapes:
+                _xe_producer_adjoint[(edges,)](
+                    x,
+                    index,
+                    w,
+                    radial,
+                    g0,
+                    g1,
+                    g2,
+                    dx,
+                    dw,
+                    dr,
+                    index_stride,
+                    degree,
+                    start,
+                    width,
+                    offset,
+                    num_warps=(1, 2, 4)[degree],
+                    enable_fp_fusion=False,
+                )
+            record_xe_call("producer")
+            return
         for degree, start, width, offset in block_shapes:
             # Offline B70 disassembly shows fewer spills in this specialization.
             # Keep the measured launch settings unless explicitly requested.

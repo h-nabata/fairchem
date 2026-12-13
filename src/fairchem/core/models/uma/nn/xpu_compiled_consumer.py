@@ -15,6 +15,7 @@ import triton.language as tl
 
 from .portable_wigner import consumer_adjoint
 from .wigner_topology import kernel_indices
+from .xe_kernels import record_xe_call, use_xe_wigner
 from .xpu_wigner_kernels import _require_strict_math
 
 
@@ -162,6 +163,55 @@ def _edge_slabs_adjoint(
     tl.store(dest[:, None] + lane[None, :], out, mask)
 
 
+@triton.jit
+def _xe_adjoint_block(
+    G0,
+    G1,
+    G2,
+    W,
+    GRAD,
+    D0,
+    D1,
+    D2,
+    DW,
+    edge,
+    atom,
+    START: tl.constexpr,
+    WIDTH: tl.constexpr,
+    OFFSET: tl.constexpr,
+):
+    lane = tl.arange(0, 128)
+    node = GRAD + (atom * 9 + START) * 128 + lane
+    # Retain just WIDTH rows (at most five) of the node gradient. Streaming
+    # one packed column at a time reuses it for every row of dW = dY X^T
+    # while accumulating dX = W^T dY in the original FP32 row order.
+    gradient = ()
+    for row in tl.static_range(WIDTH):
+        gradient += (tl.load(node + row * 128),)
+    for col in tl.static_range(WIDTH):
+        source = _slab_row(G0, G1, G2, edge, START + col, 128)
+        feature = tl.load(source + lane)
+        out = tl.full((128,), 0, tl.float32)
+        for row in tl.static_range(WIDTH):
+            at = edge * 35 + OFFSET + row * WIDTH + col
+            tl.store(DW + at, tl.sum(gradient[row] * feature, 0))
+            out += gradient[row] * tl.load(W + at)
+        dest = _slab_row(D0, D1, D2, edge, START + col, 128)
+        tl.store(dest + lane, out)
+
+
+@triton.jit
+def _xe_scatter_adjoint(G0, G1, G2, W, INDEX, GRAD, D0, D1, D2, DW):
+    # One Xe subgroup covers 128 channels, one edge and all three degrees.
+    # Static block sizes let the compiler resolve every M-major slab pointer
+    # without padded rows or a cross-subgroup reduction.
+    edge = tl.program_id(0).to(tl.int64)
+    atom = tl.load(INDEX + edge).to(tl.int64)
+    _xe_adjoint_block(G0, G1, G2, W, GRAD, D0, D1, D2, DW, edge, atom, 0, 1, 0)
+    _xe_adjoint_block(G0, G1, G2, W, GRAD, D0, D1, D2, DW, edge, atom, 1, 3, 1)
+    _xe_adjoint_block(G0, G1, G2, W, GRAD, D0, D1, D2, DW, edge, atom, 4, 5, 10)
+
+
 def _validate(g0, g1, g2, w, target, nodes, channels):
     if not (
         0 < channels <= 256
@@ -253,6 +303,12 @@ def _adjoint(
     if target.numel():
         values = [a.resolve_neg().contiguous() for a in (g0, g1, g2, w, target, grad)]
         with torch.xpu.device(grad.device):
+            if channels == 128 and fma == "off" and use_xe_wigner():
+                _xe_scatter_adjoint[(target.numel(),)](
+                    *values, *outputs, num_warps=1, enable_fp_fusion=False
+                )
+                record_xe_call("consumer")
+                return outputs
             edge_tile = 8 if channels == 128 else 1
             _edge_slabs_adjoint[(triton.cdiv(target.numel(), edge_tile), 9)](
                 *values,
