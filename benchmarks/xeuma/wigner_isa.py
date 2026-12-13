@@ -3,6 +3,7 @@
 With Intel Triton 3.9 and ocloc on PATH, run from a source checkout::
 
     TRITON_INTEL_FAST_MATH=0 python benchmarks/xeuma/wigner_isa.py --sweep > isa.csv
+    TRITON_INTEL_FAST_MATH=0 python benchmarks/xeuma/wigner_isa.py --xe > xe.csv
 
 Uses a recorded B70 compiler target. The instruction counts are static per
 kernel binary. They do not include execution frequency, memory traffic or time.
@@ -28,8 +29,13 @@ from fairchem.core.models.uma.nn.xpu_compiled_consumer import (
     _edge_slabs,
     _edge_slabs_adjoint,
     _fma_options,
+    _xe_scatter_adjoint,
 )
-from fairchem.core.models.uma.nn.xpu_compiled_producer import _producer_block
+from fairchem.core.models.uma.nn.xpu_compiled_producer import (
+    _producer_block,
+    _xe_producer_adjoint,
+)
+from fairchem.core.models.uma.nn.xpu_so2 import _xe_so2_mm
 from fairchem.core.models.uma.nn.xpu_wigner_kernels import _require_strict_math
 
 # Compiler properties from the fork's B70 Triton cache, driver 1.17.39395+13.
@@ -89,14 +95,46 @@ def _variants(sweep):
                 )
 
 
+def _xe_variants():
+    yield _xe_scatter_adjoint, 1, {}
+    for degree, start, width, offset in ((0, 0, 1, 0), (1, 1, 3, 1), (2, 4, 5, 10)):
+        yield (
+            _xe_producer_adjoint,
+            (1, 2, 4)[degree],
+            dict(DEGREE=degree, START=start, WIDTH=width, OFFSET=offset),
+        )
+    for k, n in ((512, 256), (256, 128), (256, 256), (128, 128)):
+        for adjoint in (False, True):
+            yield (
+                _xe_so2_mm,
+                4,
+                dict(
+                    K=n if adjoint else k,
+                    N=k if adjoint else n,
+                    ADJOINT=adjoint,
+                    WIDE=False,
+                    BLOCK_M=32,
+                    BLOCK_N=32,
+                    BLOCK_K=8,
+                ),
+            )
+
+
 def _compile(fn, warps, constants, mode, grf_mode):
     options = _fma_options(mode)
-    constants = {**constants, "EXPLICIT_FMA": options.pop("EXPLICIT_FMA")}
+    explicit = options.pop("EXPLICIT_FMA")
+    if "EXPLICIT_FMA" in fn.arg_names:
+        constants = {**constants, "EXPLICIT_FMA": explicit}
+    if fn is _xe_so2_mm:
+        options["num_stages"] = 1
     signature = {}
     attrs = {}
     for index, name in enumerate(fn.arg_names):
         if name in constants:
             signature[name] = "constexpr"
+        elif name == "row_stride":
+            signature[name] = "i32"
+            attrs[(index,)] = [["tt.divisibility", 16]]
         elif name in ("INDEX_STRIDE", "edges"):
             signature[name] = "i32"
         else:
@@ -171,6 +209,11 @@ def main():
         action="store_true",
         help="also vary GRFs and producer adjoint subgroup counts",
     )
+    parser.add_argument(
+        "--xe",
+        action="store_true",
+        help="include the specialized Wigner and SO(2) kernels at production settings",
+    )
     args = parser.parse_args()
     _require_strict_math()
     version = _ocloc("--version")
@@ -198,6 +241,30 @@ def main():
                     }
                     for grf_mode in grf_variants
                 )
+        if args.xe:
+            for fn, warps, constants in _xe_variants():
+                gemm = fn is _xe_so2_mm
+                grf = "256" if gemm else "default"
+                rows.append(
+                    dict(
+                        triton=triton.__version__,
+                        ocloc=version,
+                        target=_DEVICE,
+                        kernel=fn.__name__,
+                        channels="" if gemm else 128,
+                        degree=constants.get("DEGREE", ""),
+                        backward=constants.get("ADJOINT", True),
+                        num_warps=warps,
+                        grf_mode=grf,
+                        fma="off",
+                        **_inspect(_compile(fn, warps, constants, "off", grf)),
+                        K=constants.get("K", ""),
+                        N=constants.get("N", ""),
+                    )
+                )
+            for row in rows:
+                row.setdefault("K", "")
+                row.setdefault("N", "")
     output = csv.DictWriter(sys.stdout, fieldnames=list(rows[0]), lineterminator="\n")
     output.writeheader()
     output.writerows(rows)
