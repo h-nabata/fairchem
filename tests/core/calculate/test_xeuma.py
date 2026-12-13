@@ -261,8 +261,10 @@ def test_so2_fusion_is_automatic_only_for_auto_on_b70(
 @pytest.mark.parametrize(
     ("options", "active"),
     [
-        ({}, True),
-        ({"compile": True}, True),
+        ({}, False),
+        ({"compile": True}, False),
+        ({"compile": True, "so2_prepack": True}, True),
+        ({"so2_prepack": True}, True),
         ({"so2_prepack": False}, False),
         ({"xe_kernels": "wigner"}, False),
         ({"xe_kernels": "wigner", "so2_prepack": True}, True),

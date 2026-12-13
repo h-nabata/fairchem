@@ -322,7 +322,7 @@ def main():
     parser.add_argument(
         "--so2-prepack",
         action=argparse.BooleanOptionalAction,
-        help="Override automatic reuse of packed FP32 SO(2) GEMM operands",
+        help="Reuse frozen FP32 SO(2) GEMM operands on the Xe Wigner path",
     )
     parser.add_argument("--precision", default="fp32")
     parser.add_argument("--compile", action="store_true")
