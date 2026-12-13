@@ -256,3 +256,38 @@ def test_so2_fusion_is_automatic_only_for_auto_on_b70(
     calc = XeUMACalculator(**kwargs)
     assert calc.so2_fusion is expected
     assert not requests
+
+
+@pytest.mark.parametrize(
+    ("options", "active"),
+    [
+        ({}, False),
+        ({"compile": True}, False),
+        ({"compile": True, "so2_prepack": True}, True),
+        ({"so2_prepack": True}, True),
+        ({"so2_prepack": False}, False),
+        ({"xe_kernels": "wigner"}, False),
+        ({"xe_kernels": "wigner", "so2_prepack": True}, True),
+        ({"device": "cpu"}, False),
+    ],
+)
+def test_so2_prepack_selection(requests, monkeypatch, options, active):
+    pytest.importorskip("triton.backends.intel.compiler")
+    monkeypatch.setattr(torch.xpu, "is_available", lambda: True)
+    monkeypatch.setattr(torch.xpu, "get_device_name", lambda _: "Intel Arc Pro B70")
+    calc = XeUMACalculator(**options)
+    assert calc.so2_prepack is active
+    assert not requests
+
+
+def test_so2_prepack_rejects_incompatible_modes():
+    with pytest.raises(TypeError, match="so2_prepack"):
+        XeUMACalculator(device="cpu", so2_prepack="auto")
+    for opts in (
+        {"device": "cpu"},
+        {"xe_kernels": "off"},
+        {"xe_kernels": "so2"},
+        {"xe_kernels": "all"},
+    ):
+        with pytest.raises(ValueError, match="so2_prepack"):
+            XeUMACalculator(so2_prepack=True, **opts)

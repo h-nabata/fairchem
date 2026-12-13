@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import copy
 import math
+from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import TYPE_CHECKING
 
 import torch
@@ -23,10 +25,90 @@ from .unified_radial import (
     _tensor_cache_key,
     _wait_cache_event,
 )
-from .xe_kernels import use_xe_so2
+from .xe_kernels import use_so2_prepack, use_xe_so2
 
 if TYPE_CHECKING:
     from fairchem.core.models.uma.common.so3 import CoefficientMapping
+
+
+_PACK_DEPTH = ContextVar("uma_so2_prepack_depth", default=0)
+
+
+def _has_forward_hooks(model):
+    # A hook anywhere in the tree can change or replace a parameter between
+    # preparation and a projection. Keep the original live-weight graph then.
+    if (
+        nn.modules.module._global_forward_pre_hooks
+        or nn.modules.module._global_forward_hooks
+    ):
+        return True
+    return any(m._forward_pre_hooks or m._forward_hooks for m in model.modules())
+
+
+def _eligible_so2_orders(backbone, model):
+    if (
+        torch._C._are_functorch_transforms_active()
+        or torch.autograd.forward_ad._current_level >= 0
+        or _has_forward_hooks(model)
+    ):
+        return
+    for block in getattr(backbone, "blocks", ()):
+        layer = getattr(block, "edge_wise", None)
+        for name in ("so2_conv_1", "so2_conv_2"):
+            conv = getattr(layer, name, None)
+            for order in getattr(conv, "so2_m_conv", ()):
+                if (
+                    type(order) is SO2_m_Conv_Block
+                    and type(order.fc) is Linear
+                    and not order.training
+                    and not getattr(order, "compact_weights", False)
+                    and not getattr(order, "three_m", False)
+                    and not order.fc.weight.requires_grad
+                    and not order.fc.weight.is_inference()
+                    and order.fc.weight.dtype == torch.float32
+                ):
+                    yield order
+
+
+@contextmanager
+def prepared_so2_weights(backbone, *, model=None):
+    """Validate the frozen GEMM operands outside the compiled graph.
+
+    Keep the selection local to the current prediction, including nested
+    calls. Dynamo can reuse a graph across models of the same structure
+    because neither a Python object ID nor a weight version enters it.
+    """
+    depth = _PACK_DEPTH.get() + 1
+    token = _PACK_DEPTH.set(depth)
+    scopes = []
+    try:
+        for order in _eligible_so2_orders(
+            backbone, backbone if model is None else model
+        ):
+            order.block_weight()
+            # The predictor serializes its own model. Restore each marker
+            # even when a nested model or the compiled graph raises.
+            scopes.append((order, order._pack_depth))
+            order._pack_depth = depth
+        yield
+    finally:
+        for order, previous in reversed(scopes):
+            order._pack_depth = previous
+        _PACK_DEPTH.reset(token)
+
+
+class _FrozenSO2Linear(torch.autograd.Function):
+    """Use a contiguous right operand for both GEMMs without a runtime copy."""
+
+    @staticmethod
+    def forward(ctx, x, forward_weight, adjoint_weight):
+        ctx.save_for_backward(adjoint_weight)
+        return x @ forward_weight
+
+    @staticmethod
+    def backward(ctx, grad):
+        (adjoint_weight,) = ctx.saved_tensors
+        return grad @ adjoint_weight, None, None
 
 
 class SO2_m_Conv(torch.nn.Module):
@@ -138,18 +220,23 @@ class SO2_m_Conv_Block(torch.nn.Module):
         )
         self.fc.weight.data.mul_(1 / math.sqrt(2))
 
+        self._pack_depth = 0
         self.compact_weights = False
         self.register_buffer("_w_block", None, persistent=False)
+        self.register_buffer("_w_forward", None, persistent=False)
         self._w_block_key = None
         self._w_block_owner = ()
+        self._w_block_stream = None
         self._w_block_event = None
         self.register_buffer("_w_sum", None, persistent=False)
         self._w_sum_meta = None
 
     def _apply(self, fn, recurse=True):
         self._w_block = None
+        self._w_forward = None
         self._w_block_key = None
         self._w_block_owner = ()
+        self._w_block_stream = None
         self._w_block_event = None
         self._w_sum = None
         self._w_sum_meta = None
@@ -159,8 +246,11 @@ class SO2_m_Conv_Block(torch.nn.Module):
         state = super().__getstate__()
         state["_buffers"] = dict(state["_buffers"])
         state["_buffers"]["_w_block"] = None
+        state["_buffers"]["_w_forward"] = None
         state["_w_block_key"] = None
         state["_w_block_owner"] = ()
+        state["_pack_depth"] = 0
+        state["_w_block_stream"] = None
         state["_w_block_event"] = None
         state["_buffers"]["_w_sum"] = None
         state["_w_sum_meta"] = None
@@ -168,7 +258,10 @@ class SO2_m_Conv_Block(torch.nn.Module):
 
     def __setstate__(self, state):
         super().__setstate__(state)
+        self._pack_depth = 0
         # Whole-module checkpoints can predate this derived buffer.
+        if "_w_forward" not in self._buffers:
+            self.register_buffer("_w_forward", None, persistent=False)
         if "_w_sum" not in self._buffers:
             self.register_buffer("_w_sum", None, persistent=False)
         self._w_sum_meta = None
@@ -179,18 +272,28 @@ class SO2_m_Conv_Block(torch.nn.Module):
             (torch.cat((W1, -W2), dim=1), torch.cat((W2, W1), dim=1)), dim=0
         ).contiguous()
 
-    _derived_inference_buffers = frozenset({"_w_block", "_w_sum"})
+    _derived_inference_buffers = frozenset({"_w_block", "_w_forward", "_w_sum"})
 
     @torch.inference_mode(False)
     @torch.no_grad()
-    def _build_w_block(self) -> None:
+    def _build_w_block(self, *, dual=False) -> None:
         """
         Cache a block matrix for frozen inference, tracking weight mutations.
         """
         self._w_block = self._make_w_block()
+        self._w_forward = self._w_block.T.contiguous() if dual else None
         self._w_block_key = _tensor_cache_key(self.fc.weight)
         self._w_block_owner = (self.fc.weight,)
         self._w_block_event = _record_cache_event(self._w_block)
+        self._w_block_stream = (
+            torch.xpu.current_stream(self._w_block.device)
+            if self._w_block.device.type == "xpu"
+            else None
+        )
+
+    def _prepared_for_call(self):
+        depth = _PACK_DEPTH.get()
+        return depth != 0 and self._pack_depth == depth
 
     def block_weight(self) -> torch.Tensor:
         """
@@ -199,25 +302,59 @@ class SO2_m_Conv_Block(torch.nn.Module):
         # Compilers can fold this pure expression; avoid tracing Python cache
         # mutations or reading version counters inside the captured region.
         if torch.compiler.is_compiling():
+            if self._prepared_for_call():
+                return self._w_block
+            return self._make_w_block()
+        if use_so2_prepack() and (
+            torch._C._are_functorch_transforms_active()
+            or torch.autograd.forward_ad._current_level >= 0
+        ):
             return self._make_w_block()
         if torch.is_grad_enabled() and self.fc.weight.requires_grad:
             block = self._make_w_block()
             # Keep only a detached snapshot for a later inference call. A
             # differentiable caller always builds its own fresh graph.
             self._w_block = block.detach()
+            self._w_forward = None
             self._w_block_key = _tensor_cache_key(self.fc.weight)
             self._w_block_owner = (self.fc.weight,)
             self._w_block_event = _record_cache_event(self._w_block)
+            self._w_block_stream = None
             return block
         key = _tensor_cache_key(self.fc.weight)
+        # For B70 UMA-S m=1 keep a row-major RHS for each direction.
+        # The two layouts are created under one version key and one event.
+        dual = (
+            use_so2_prepack()
+            and self.m == 1
+            and self.out_channels_half == 256
+            and self.in_size in (256, 512)
+            and key is not None
+            and not self.training
+            and not self.fc.weight.requires_grad
+            and self.fc.weight.dtype == torch.float32
+        )
         # Upstream whole-module checkpoints can contain an unversioned block.
         if (
             self._w_block is None
             or key is None
             or key != getattr(self, "_w_block_key", None)
+            or (dual and self._w_forward is None)
         ):
-            self._build_w_block()
-        _wait_cache_event(self._w_block_event, self._w_block)
+            self._build_w_block(dual=dual)
+        # The allocation stream already orders writes and controls lifetime.
+        # Other streams still wait for the build and record allocator use.
+        if (
+            self._w_block.device.type == "xpu"
+            and use_so2_prepack()
+            and getattr(self, "_w_block_stream", None)
+            == torch.xpu.current_stream(self._w_block.device)
+        ):
+            return self._w_block
+        if self._w_forward is None:
+            _wait_cache_event(self._w_block_event, self._w_block)
+        else:
+            _wait_cache_event(self._w_block_event, self._w_block, self._w_forward)
         return self._w_block
 
     def _weight_sum(self, a, b):
@@ -291,7 +428,22 @@ class SO2_m_Conv_Block(torch.nn.Module):
                 # Only the fresh GEMM result is overwritten. The three
                 # products remain ordinary differentiable torch operations.
                 return torch.cat((p - q, r.sub_(p).sub_(q)), dim=-1)
-            return x @ self.block_weight().T
+            block = self.block_weight()
+            if (
+                use_so2_prepack()
+                and (not torch.compiler.is_compiling() or self._prepared_for_call())
+                and self._w_forward is not None
+                and not torch.are_deterministic_algorithms_enabled()
+                and not self.training
+                and not self.fc.weight.requires_grad
+                and x.ndim == 2
+                and x.dtype == torch.float32
+                and not torch.is_autocast_enabled(x.device.type)
+                and not torch._C._are_functorch_transforms_active()
+                and torch.autograd.forward_ad._current_level < 0
+            ):
+                return _FrozenSO2Linear.apply(x, self._w_forward, block)
+            return x @ block.T
         # Apply the original real and imaginary weights to both halves,
         # without expanding [W1, -W2; W2, W1] in device memory.
         real, imag = self.fc(x.reshape(x.shape[0], 2, self.in_size)).unbind(1)
