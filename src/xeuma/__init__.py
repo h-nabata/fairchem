@@ -59,6 +59,8 @@ class XeUMACalculator(FAIRChemCalculator):
     On B70, automatic eager inference fuses the gate between the two SO(2)
     projections. Set so2_fusion=False to disable just this step. Compiled
     inference keeps the previous gate unless so2_fusion=True is requested.
+    so2_prepack enables reuse of the frozen SO(2) GEMM operands in
+    compiled inference and skips redundant same-stream waits in eager mode.
     An explicit xe_kernels choice preserves its original behavior unless
     so2_fusion=True is also requested with xe_kernels='wigner'.
     """
@@ -82,6 +84,7 @@ class XeUMACalculator(FAIRChemCalculator):
         hessian: bool = False,
         xe_kernels: str = "auto",
         so2_fusion: bool | None = None,
+        so2_prepack: bool | None = None,
     ):
         if not all(isinstance(flag, bool) for flag in (three_m, joint_forces, hessian)):
             raise TypeError("three_m, joint_forces and hessian must be boolean")
@@ -122,6 +125,13 @@ class XeUMACalculator(FAIRChemCalculator):
             raise TypeError("so2_fusion must be boolean or None")
         if so2_fusion and xe_kernels != "wigner":
             raise ValueError("so2_fusion requires the FP32 Xe Wigner path")
+        if so2_prepack is None:
+            so2_prepack = automatic and xe_kernels == "wigner"
+        if not isinstance(so2_prepack, bool):
+            raise TypeError("so2_prepack must be boolean or None")
+        if so2_prepack and xe_kernels != "wigner":
+            raise ValueError("so2_prepack requires the FP32 Xe Wigner path")
+        self.so2_prepack = so2_prepack
         self.so2_fusion = so2_fusion
         self.xe_kernels = xe_kernels
         self.last_xe_calls = {}
@@ -139,7 +149,7 @@ class XeUMACalculator(FAIRChemCalculator):
         self.joint_forces = joint_forces
         self.last_validation = {}
         with wigner_prediction(self._mode, fma), xe_prediction(
-            xe_kernels, fusion=so2_fusion
+            xe_kernels, fusion=so2_fusion, prepack=so2_prepack
         ):
             settings = replace(
                 inference_settings_high_precision(),
@@ -218,6 +228,7 @@ class XeUMACalculator(FAIRChemCalculator):
             xe_prediction(
                 "off" if higher else getattr(self, "xe_kernels", "off"),
                 fusion=not higher and getattr(self, "so2_fusion", False),
+                prepack=not higher and getattr(self, "so2_prepack", False),
             ) as calls,
         ):
             super()._calculate(atoms, properties, system_changes)

@@ -79,6 +79,9 @@ def compare(values, reference, natoms):
 def run(args):
     xe_kernels = getattr(args, "xe_kernels", None)
     so2_fusion = getattr(args, "so2_fusion", None)
+    so2_prepack = getattr(args, "so2_prepack", None)
+    if args.backend == "fork" and so2_prepack:
+        raise ValueError("fork does not support --so2-prepack")
     if args.backend == "fork" and so2_fusion:
         raise ValueError("fork does not support --so2-fusion")
     if args.backend == "fork" and xe_kernels not in (None, "off"):
@@ -167,6 +170,8 @@ def run(args):
         # Keep the checkout's own default, including older calculators that
         # predate this keyword, when the benchmark specifies no policy.
         kernel_options = {} if xe_kernels is None else {"xe_kernels": xe_kernels}
+        if so2_prepack is not None:
+            kernel_options["so2_prepack"] = so2_prepack
         if so2_fusion is not None:
             kernel_options["so2_fusion"] = so2_fusion
         calc = XeUMACalculator(
@@ -232,6 +237,7 @@ def run(args):
         "backend": getattr(calc, "backend", "fork"),
         "xe_kernels": getattr(calc, "xe_kernels", "off"),
         "so2_fusion": getattr(calc, "so2_fusion", False),
+        "so2_prepack": getattr(calc, "so2_prepack", False),
         "last_xe_calls": dict(getattr(calc, "last_xe_calls", {})),
         "precision": args.precision,
         "compile": args.compile,
@@ -312,6 +318,11 @@ def main():
         "--so2-fusion",
         action=argparse.BooleanOptionalAction,
         help="Override automatic fusion of the SO(2) projection bias and inter-layer gate",
+    )
+    parser.add_argument(
+        "--so2-prepack",
+        action=argparse.BooleanOptionalAction,
+        help="Override automatic reuse of packed FP32 SO(2) GEMM operands",
     )
     parser.add_argument("--precision", default="fp32")
     parser.add_argument("--compile", action="store_true")

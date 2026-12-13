@@ -1605,11 +1605,24 @@ class MLIPPredictUnit(PredictUnit[AtomicData], MLIPPredictUnitProtocol):
         approximation_context = approximate_ops_context(
             self.inference_settings.series_b
         )
+        packed_context = nullcontext()
+        if (
+            device_type == "xpu"
+            and self.inference_settings.compile
+            and not higher_order
+        ):
+            from fairchem.core.models.uma.nn.xe_kernels import use_so2_prepack
+
+            if use_so2_prepack():
+                from fairchem.core.models.uma.nn.so2_layers import prepared_so2_weights
+
+                packed_context = prepared_so2_weights(self.model.module.backbone)
         with (
             inference_context,
             precision_context,
             autocast_context,
             approximation_context,
+            packed_context,
         ):
             if self.inference_settings.nitro and nitro_geometry_key is not None:
                 output = inference_model(data, geometry_key=nitro_geometry_key)

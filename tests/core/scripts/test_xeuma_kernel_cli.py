@@ -13,10 +13,12 @@ import xeuma
 from benchmarks.xeuma import bench
 
 
-@pytest.mark.parametrize("fusion", [None, False, True])
+@pytest.mark.parametrize(
+    ("fusion", "prepack"), [(None, None), (False, True), (True, False), (True, True)]
+)
 @pytest.mark.parametrize("mode", [None, "off", "so2", "wigner", "all", "auto"])
 def test_cli_records_resolved_policy_and_final_calls(
-    mode, fusion, monkeypatch, tmp_path
+    mode, fusion, prepack, monkeypatch, tmp_path
 ):
     model = tmp_path / "model.pt"
     model.touch()
@@ -36,6 +38,8 @@ def test_cli_records_resolved_policy_and_final_calls(
         argv.extend(["--xe-kernels", mode])
     if fusion is not None:
         argv.append("--so2-fusion" if fusion else "--no-so2-fusion")
+    if prepack is not None:
+        argv.append("--so2-prepack" if prepack else "--no-so2-prepack")
     monkeypatch.setattr(sys, "argv", argv)
     selected = "wigner" if mode in (None, "auto") else mode
     counts = {}
@@ -50,6 +54,10 @@ def test_cli_records_resolved_policy_and_final_calls(
         return np.zeros_like(atoms.positions)
 
     def calculator(**kwargs):
+        if prepack is None:
+            assert "so2_prepack" not in kwargs
+        else:
+            assert kwargs["so2_prepack"] is prepack
         if fusion is None:
             assert "so2_fusion" not in kwargs
         else:
@@ -62,6 +70,7 @@ def test_cli_records_resolved_policy_and_final_calls(
             backend="checked",
             xe_kernels=selected,
             so2_fusion=bool(fusion),
+            so2_prepack=bool(prepack),
             last_xe_calls=counts,
             reset=lambda: None,
             graph_counts=dict,
@@ -74,6 +83,7 @@ def test_cli_records_resolved_policy_and_final_calls(
     report = json.loads((out / "bench.json").read_text())
     assert calls == [60, 60, 60]
     assert report["so2_fusion"] is bool(fusion)
+    assert report["so2_prepack"] is bool(prepack)
     assert report["xe_kernels"] == selected
     assert report["last_xe_calls"] == counts
 
@@ -83,3 +93,8 @@ def test_fork_rejects_xe_policy_before_model_io(mode):
     args = SimpleNamespace(backend="fork", xe_kernels=mode)
     with pytest.raises(ValueError, match="fork only supports --xe-kernels off"):
         bench.run(args)
+
+
+def test_fork_rejects_so2_prepack_before_model_io():
+    with pytest.raises(ValueError, match="fork does not support --so2-prepack"):
+        bench.run(SimpleNamespace(backend="fork", so2_prepack=True))
